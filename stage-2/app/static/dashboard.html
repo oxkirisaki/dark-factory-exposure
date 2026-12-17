@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exposure Operations</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --ink: #e8edf2;
+    --muted: #94a3b8;
+    --panel: #111820;
+    --panel-2: #17212b;
+    --line: #2b3946;
+    --accent: #d6a84b;
+    --good: #57b89c;
+    --bad: #e06c75;
+    --radius: 5px;
+    --mono: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+    --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: #0b1015;
+    color: var(--ink);
+    font: 14px/1.45 var(--sans);
+  }
+  .shell { max-width: 1180px; margin: 0 auto; padding: 30px 24px 48px; }
+  header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 24px;
+    align-items: end;
+    padding-bottom: 18px;
+    border-bottom: 1px solid var(--line);
+  }
+  .eyebrow {
+    margin: 0 0 5px;
+    color: var(--accent);
+    font: 700 11px/1 var(--mono);
+    letter-spacing: .14em;
+    text-transform: uppercase;
+  }
+  h1 { margin: 0; font-size: clamp(24px, 4vw, 38px); line-height: 1.05; letter-spacing: -.025em; }
+  .subtitle { max-width: 580px; margin: 9px 0 0; color: var(--muted); }
+  .controls {
+    display: grid;
+    grid-template-columns: minmax(210px, 1fr) auto auto;
+    gap: 8px;
+    align-items: end;
+  }
+  label { display: grid; gap: 6px; color: var(--muted); font-size: 12px; font-weight: 650; }
+  input, select, button {
+    min-height: 40px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+    color: var(--ink);
+    font: inherit;
+  }
+  input, select { width: 100%; padding: 0 11px; }
+  input:focus, select:focus, button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  button { padding: 0 15px; cursor: pointer; font-weight: 700; }
+  button:hover { background: var(--panel-2); border-color: #46596a; }
+  .primary { background: var(--accent); border-color: var(--accent); color: #17130a; }
+  .primary:hover { background: #e2b85f; border-color: #e2b85f; }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin: 20px 0 12px;
+  }
+  .toolbar h2 { margin: 0; font-size: 16px; }
+  .toolbar label { grid-template-columns: auto minmax(150px, 220px); align-items: center; }
+  .error {
+    margin: 18px 0 0;
+    padding: 11px 13px;
+    border: 1px solid #713a42;
+    border-left: 3px solid var(--bad);
+    border-radius: var(--radius);
+    background: #25171b;
+    color: #ffc5ca;
+  }
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    overflow: hidden;
+    background: var(--panel);
+  }
+  .metric { min-width: 0; padding: 15px 16px; border-right: 1px solid var(--line); }
+  .metric:last-child { border-right: 0; }
+  .metric span { display: block; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+  .metric strong { display: block; margin-top: 7px; font: 650 24px/1 var(--mono); overflow-wrap: anywhere; }
+  .exposure-shell { margin-top: 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); overflow: hidden; }
+  .exposure-head, .exposure-row {
+    display: grid;
+    grid-template-columns: 1.1fr 1.6fr 1.25fr .75fr .75fr;
+    gap: 14px;
+    align-items: center;
+  }
+  .exposure-head { padding: 10px 14px; background: #0e151c; color: var(--muted); font: 700 11px/1 var(--mono); text-transform: uppercase; letter-spacing: .07em; }
+  .exposure-row { padding: 13px 14px; border-top: 1px solid var(--line); }
+  .exposure-row:hover { background: var(--panel-2); }
+  .mono { font-family: var(--mono); overflow-wrap: anywhere; }
+  .state { justify-self: start; padding: 4px 7px; border: 1px solid var(--line); border-radius: 3px; font: 700 11px/1 var(--mono); text-transform: uppercase; }
+  .state.open { color: #a9c2d8; }
+  .state.overdue { color: #f2c66d; border-color: #66522f; }
+  .state.exploited { color: #ff9da6; border-color: #713a42; }
+  .empty { margin: 0; padding: 28px 14px; color: var(--muted); text-align: center; }
+  .empty[hidden], .error[hidden] { display: none; }
+  @media (max-width: 800px) {
+    header { grid-template-columns: 1fr; }
+    .controls { grid-template-columns: 1fr 1fr; }
+    .controls label { grid-column: 1 / -1; }
+    .metrics { grid-template-columns: repeat(2, 1fr); }
+    .metric { border-bottom: 1px solid var(--line); }
+    .metric:nth-child(2n) { border-right: 0; }
+    .exposure-head { display: none; }
+    .exposure-row { grid-template-columns: 1fr 1fr; }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    button, input, select { transition: border-color 120ms ease, background-color 120ms ease; }
+  }
+</style>
+</head>
+<body>
+<main class="shell">
+  <header>
+    <div>
+      <p class="eyebrow">Exposure / Operations</p>
+      <h1>Fleet exposure console</h1>
+      <p class="subtitle">Open the operations fleet with an ops token. Exposure rows remain server-ordered and can be narrowed by ecosystem.</p>
+    </div>
+    <div class="controls">
+      <label for="token">Operations token
+        <input id="token" data-testid="dashboard-token" type="password" autocomplete="off" spellcheck="false">
+      </label>
+      <button id="open" data-testid="dashboard-open" class="primary" type="button">Open fleet</button>
+      <button id="refresh" data-testid="dashboard-refresh" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <div id="error" data-testid="dashboard-error" class="error" role="alert" hidden></div>
+
+  <div class="toolbar">
+    <h2>Open exposure ledger</h2>
+    <label for="ecosystem">Ecosystem
+      <select id="ecosystem" data-testid="exposures-ecosystem">
+        <option value="">Every ecosystem</option>
+        <option value="plain">plain</option>
+        <option value="wren">wren</option>
+        <option value="heron">heron</option>
+        <option value="crane">crane</option>
+      </select>
+    </label>
+  </div>
+
+  <section id="metrics" class="metrics" aria-label="Fleet summary"></section>
+
+  <section class="exposure-shell" aria-label="Open exposures">
+    <div class="exposure-head" aria-hidden="true">
+      <span>Deployment</span><span>Package</span><span>Version</span><span>Due</span><span>State</span>
+    </div>
+    <div id="exposures" data-testid="exposures"></div>
+  </section>
+  <p id="empty" class="empty" hidden>No matching open exposures.</p>
+</main>
+<script>
+(() => {
+  "use strict";
+  const opened = { value: false };
+  const tokenInput = document.getElementById("token");
+  const errorBox = document.getElementById("error");
+  const metrics = document.getElementById("metrics");
+  const exposures = document.getElementById("exposures");
+  const empty = document.getElementById("empty");
+  const ecosystem = document.getElementById("ecosystem");
+
+  function clearFleet() {
+    metrics.replaceChildren();
+    exposures.replaceChildren();
+    empty.hidden = true;
+  }
+
+  function showError(message) {
+    errorBox.textContent = message;
+    errorBox.hidden = false;
+  }
+
+  function clearError() {
+    errorBox.textContent = "";
+    errorBox.hidden = true;
+  }
+
+  function metric(name, value) {
+    const cell = document.createElement("div");
+    cell.className = "metric";
+    const label = document.createElement("span");
+    label.textContent = name;
+    const number = document.createElement("strong");
+    number.dataset.testid = `summary-${name}`;
+    number.textContent = String(value);
+    cell.append(label, number);
+    return cell;
+  }
+
+  function renderSummary(summary) {
+    metrics.replaceChildren(
+      metric("day", summary.day),
+      metric("open-exposures", summary.open_exposures),
+      metric("overdue", summary.overdue),
+      metric("exploited-open", summary.exploited_open),
+      metric("risk", summary.risk)
+    );
+  }
+
+  function renderExposure(row) {
+    const article = document.createElement("article");
+    article.className = "exposure-row";
+    article.dataset.testid = `exposure-${row.deployment_id}/${row.advisory_id}`;
+
+    const deployment = document.createElement("span");
+    deployment.className = "mono";
+    deployment.textContent = row.deployment_id;
+
+    const packageName = document.createElement("span");
+    packageName.className = "mono";
+    packageName.dataset.testid = `exposure-${row.deployment_id}/${row.advisory_id}-package`;
+    packageName.textContent = `${row.ecosystem} ${row.package}`;
+
+    const version = document.createElement("span");
+    version.className = "mono";
+    version.dataset.testid = `exposure-${row.deployment_id}/${row.advisory_id}-version`;
+    version.textContent = row.version;
+
+    const due = document.createElement("span");
+    due.className = "mono";
+    due.dataset.testid = `exposure-${row.deployment_id}/${row.advisory_id}-due`;
+    due.textContent = String(row.fix_by);
+
+    const state = document.createElement("span");
+    state.className = "state";
+    state.dataset.testid = `exposure-${row.deployment_id}/${row.advisory_id}-state`;
+    state.textContent = row.exploited ? "exploited" : row.overdue ? "overdue" : "open";
+
+    article.append(deployment, packageName, version, due, state);
+    return article;
+  }
+
+  async function api(path, token) {
+    const response = await fetch(path, { headers: { Authorization: `Bearer ${token}` } });
+    let body = null;
+    try { body = await response.json(); } catch (_) { /* handled below */ }
+    if (!response.ok) {
+      const detail = body && body.error && body.error.message ? body.error.message : `request failed (${response.status})`;
+      throw new Error(detail);
+    }
+    return body;
+  }
+
+  async function load() {
+    clearError();
+    clearFleet();
+    const token = tokenInput.value.trim();
+    const selected = ecosystem.value;
+    const query = selected ? `?limit=50&ecosystem=${encodeURIComponent(selected)}` : "?limit=50";
+    try {
+      const [summary, ledger] = await Promise.all([
+        api("/summary", token),
+        api(`/exposures${query}`, token)
+      ]);
+      renderSummary(summary);
+      for (const row of ledger.exposures) exposures.append(renderExposure(row));
+      empty.hidden = ledger.exposures.length !== 0;
+      opened.value = true;
+    } catch (error) {
+      opened.value = false;
+      clearFleet();
+      showError(error.message || "Could not open the fleet");
+    }
+  }
+
+  document.getElementById("open").addEventListener("click", load);
+  document.getElementById("refresh").addEventListener("click", () => {
+    if (opened.value) load();
+  });
+  ecosystem.addEventListener("change", () => {
+    if (opened.value) load();
+  });
+})();
+</script>
+</body>
+</html>
