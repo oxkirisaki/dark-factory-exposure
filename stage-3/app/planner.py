@@ -465,11 +465,16 @@ def _open_pairs(state, day: int, deployments: list, running: dict, done: set):
     return found
 
 
-def _open_exposures_ranked(state, day: int, deployments: list, running: dict,
-                           done: set) -> list:
-    """Remaining open (deployment, ecosystem, package, advisory) entries ranked
-    by heaviest weight.  One entry per (deployment, package) pair: its heaviest
-    open advisory.  Packages already upgraded this plan are excluded."""
+def _all_open_exposures_ranked(state, day: int, deployments: list, running: dict,
+                               done: set) -> list:
+    """Every open (deployment, advisory) whose package was not upgraded this plan,
+    ranked by heaviest weight first.
+
+    Rule 4 audits every open exposure, not just the heaviest advisory per
+    package, so each open advisory must get its own chance to be closed while
+    slots remain.  Packages already upgraded this plan (in ``done``) are skipped:
+    the auditor skips them too, since all their exposures were handled today.
+    """
     ranked = []
     for deployment_id in deployments:
         if not state.windowed(deployment_id, day) or state.frozen(deployment_id, day):
@@ -488,15 +493,8 @@ def _open_exposures_ranked(state, day: int, deployments: list, running: dict,
             ranked.append((-state.weight(deployment_id, advisory_id, day),
                            deployment_id, eco, package, advisory_id))
     ranked.sort()
-    seen = set()
-    result = []
-    for _neg, deployment_id, eco, package, advisory_id in ranked:
-        pair = (deployment_id, eco, package)
-        if pair in seen:
-            continue
-        seen.add(pair)
-        result.append((deployment_id, eco, package, advisory_id))
-    return result
+    return [(deployment_id, eco, package, advisory_id)
+            for _neg, deployment_id, eco, package, advisory_id in ranked]
 
 
 # ---- single-upgrade selection -----------------------------------------------
@@ -888,78 +886,29 @@ def _compute_plan(state: State, day: int, slots: int) -> list:
     def phase_c() -> bool:
         """Close remaining open exposures while slots remain.
 
-        One loss-improving ranked pass closes every exposure that has a
-        rule-3-allowed, net-positive-horizon single upgrade or a net-positive
-        fewest-upgrades closing set.  A forced rule-4 pass then closes every
+        Loss-improving re-walk passes close exposures with net-positive horizon
+        value (single upgrade before fewest-upgrades multi set, heaviest
+        exposure first).  Forced rule-4 re-walk passes then close every
         remaining closable exposure (any horizon value) while slots remain, so
-        the plan is rule-4 maximal.
+        the plan is rule-4 maximal: while slots remain, no rule-3-allowed set
+        of one deployment's upgrades would close an open exposure.  Each pass
+        walks every open exposure (not just the heaviest per package) and the
+        walk repeats while additions keep happening, so closures enabled by
+        earlier same-day upgrades are not missed.
         """
         if remaining() <= 0:
             return False
         added = False
 
-        # ---- loss-improving ranked pass ----------------------------------
-        ranked = _open_exposures_ranked(state, day, deployments, running, done)
-        deferred = []
-        for deployment_id, eco, package, advisory_id in ranked:
-            if remaining() <= 0:
-                break
-            if (deployment_id, advisory_id) not in state.exposures:
-                continue
-            pair = (deployment_id, eco, package)
-            if pair in done:
-                continue
-            running_text = running[deployment_id].get((eco, package))
-            if running_text is None:
-                continue
-            advisory = state.advisories[advisory_id]
-            best = _select_single(deployment_id, eco, package, running_text,
-                                  advisory, eff_running[deployment_id])
-            if best is not None and best[0] > 0:
-                _value, cost, upg = best
-                add_upgrade(upg)
-                added = True
-                continue
-            # Closable but not loss-improving (or no single closer): remember
-            # for a multi-upgrade closing set and the forced rule-4 pass.
-            targets = _targets_cached(eco, package)
-            closers = _closers(state, deployment_id, eco, package,
-                               running_text, advisory, targets)
-            deferred.append((deployment_id, eco, package, closers))
-
-        # ---- loss-improving multi-upgrade closing sets -------------------
-        for deployment_id, eco, package, closers in deferred:
-            if remaining() <= 0:
-                break
-            running_text = running[deployment_id].get((eco, package))
-            if running_text is None or not closers:
-                continue
-            extra = _closing(state, deployment_id, upgrades, done, remaining(),
-                             running[deployment_id], eco, package, closers,
-                             used_groups)
-            if extra is None:
-                continue
-            mcost = _marginal_set_cost(extra, used_groups)
-            if mcost > remaining():
-                continue
-            value = _set_value(state, deployment_id, extra, factor_paths,
-                               closed_cache, opened_cache, day,
-                               eff_running[deployment_id])
-            if value <= 0:
-                continue
-            for upg in extra:
-                add_upgrade(upg)
-            added = True
-
-        # ---- forced rule-4 pass: close every remaining closable exposure ---
-        #    so the plan is rule-4 maximal even when no loss-improving
-        #    closure exists.  A single scan suffices: rule 3 prevents an
-        #    upgrade from opening a new exposure on a different package, and
-        #    an upgraded package's pair is done (all its exposures are skipped
-        #    by the auditor).
-        if remaining() > 0:
-            ranked = _open_exposures_ranked(state, day, deployments, running, done)
-            for deployment_id, eco, package, advisory_id in ranked:
+        def _pass(require_positive: bool) -> bool:
+            """One ranked walk over every open exposure.  Single upgrade first
+            (fewest upgrades), then a fewest-upgrades multi closing set.
+            Returns whether anything was added; re-walking while true drives
+            both loss improvement and rule-4 maximality to a fixpoint."""
+            made = False
+            for deployment_id, eco, package, advisory_id in \
+                    _all_open_exposures_ranked(state, day, deployments,
+                                               running, done):
                 if remaining() <= 0:
                     break
                 if (deployment_id, advisory_id) not in state.exposures:
@@ -971,16 +920,17 @@ def _compute_plan(state: State, day: int, slots: int) -> list:
                 if running_text is None:
                     continue
                 advisory = state.advisories[advisory_id]
+                best = _select_single(deployment_id, eco, package, running_text,
+                                      advisory, eff_running[deployment_id])
+                if best is not None and (not require_positive or best[0] > 0):
+                    add_upgrade(best[2])
+                    made = True
+                    added = True
+                    continue
                 targets = _targets_cached(eco, package)
                 closers = _closers(state, deployment_id, eco, package,
                                    running_text, advisory, targets)
                 if not closers:
-                    continue
-                best = _select_single(deployment_id, eco, package, running_text,
-                                      advisory, eff_running[deployment_id])
-                if best is not None:
-                    add_upgrade(best[2])
-                    added = True
                     continue
                 extra = _closing(state, deployment_id, upgrades, done, remaining(),
                                  running[deployment_id], eco, package, closers,
@@ -990,9 +940,23 @@ def _compute_plan(state: State, day: int, slots: int) -> list:
                 mcost = _marginal_set_cost(extra, used_groups)
                 if mcost > remaining():
                     continue
+                value = _set_value(state, deployment_id, extra, factor_paths,
+                                   closed_cache, opened_cache, day,
+                                   eff_running[deployment_id])
+                if require_positive and value <= 0:
+                    continue
                 for upg in extra:
                     add_upgrade(upg)
+                made = True
                 added = True
+            return made
+
+        # Loss-improving: net-positive horizon value only.
+        while remaining() > 0 and _pass(require_positive=True):
+            pass
+        # Forced rule-4: every remaining closable exposure, any horizon value.
+        while remaining() > 0 and _pass(require_positive=False):
+            pass
         return added
 
     # ---- drive: phase A (shared-slot groups), phase C (rule-4 closing). -----
