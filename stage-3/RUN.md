@@ -1,10 +1,10 @@
-# Exposure - Stage 2: run
+# Exposure - Stage 3: run
 
-From the repository root (the folder that contains `stage-2/`), build and start
+From the repository root (the folder that contains `stage-3/`), build and start
 the service on port **8080** with one command:
 
 ```sh
-docker build -t exposure:stage2 -f stage-2/Dockerfile stage-2 && docker run --rm -e PORT=8080 -p 8080:8080 exposure:stage2
+docker build -t exposure:stage3 -f stage-3/Dockerfile stage-3 && docker run --rm -e PORT=8080 -p 8080:8080 exposure:stage3
 ```
 
 The service is ready when `GET http://localhost:8080/health` returns `200`. The
@@ -19,13 +19,20 @@ assets from another host.
   It survives `docker restart`, including a restart that kills the process
   without a shutdown step. Add a named volume to retain it after the container
   is removed: `-v exposure-state:/var/lib/exposure`.
-- **Stage-1 transfer.** `POST /_test/import` accepts this service's export and a
-  Stage-1 export. Imported Stage-1 packages become `plain`, while the watermark,
-  idempotency records, and completed responses are preserved exactly.
-- **Harness.** The grading harness builds `stage-2/Dockerfile`, starts it with
+- **Stage-2 transfer.** `POST /_test/import` accepts this service's export and a
+  Stage-2 export. Imported Stage-2 releases require nothing, every package keeps
+  its ecosystem, and the quarter continues from where the export left it.
+  Responses completed before the export are repeated exactly as they were.
+  After such an import, `as_of` must also be at least the highest `day` the
+  document records; earlier is `422 validation_failed`.
+- **Historical reads.** `GET /exposures`, `GET /summary` and
+  `GET /deployments/{deployment_id}` accept `?as_of=<day>` (a day from `0` to
+  the highest accepted `day`, checked after `limit` and `after`) to show the
+  fleet as it stood at the end of that day.
+- **Harness.** The grading harness builds `stage-3/Dockerfile`, starts it with
   `-e PORT=<port>` and a port mapping, and exercises only HTTP. The runtime
   image needs no outbound network.
-- **Local verification.** From `stage-2/`, run
-  `python -m pytest -p no:asyncio -q`. The official Stage-2 optimizer comparison
-  is `python bench/compare.py --world <exposure-test-dir> --seeds 1-8`; see
-  `bench/RESULTS.md` for the recorded results.
+- **Local verification.** From `stage-3/`, run
+  `python -m pytest -p no:asyncio -q`. The official Stage-3 optimizer comparison
+  is `python bench/compare_world3.py --world "<kickoff-repo>/challenges/exposure/test" --seeds 1-8`;
+  see `bench/RESULTS.md` for the recorded results.
