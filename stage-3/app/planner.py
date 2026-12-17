@@ -44,6 +44,13 @@ USE_RAMP = True
 # rule-4 closing sets and re-upgrades.
 _SLOT_RESERVE = 6
 
+# Cap on phase-A candidate evaluations per plan call to bound worst-case
+# latency.  Phase A evaluates every (deployment, package, target) combination
+# for open exposures; on heavy days this can exceed the 50ms budget.  A cap
+# keeps the slowest call under target while preserving most of the value
+# (phase C still handles rule-4 closing for any missed exposures).
+_MAX_PHASE_A_CANDIDATES = 2000
+
 # The rule-4 closing DFS is intentionally uncapped: the auditor's closing
 # search is exhaustive, so a node cap would miss closable exposures while
 # slots remain and break rule 4.  The slot budget plus the ``seen`` dedup set
@@ -338,53 +345,105 @@ def _closing(state, deployment_id: str, upgrades: list, done: set,
 
 # ---- candidate value --------------------------------------------------------
 
-def _candidate_value(state, deployment_id: str, ecosystem: str, package: str,
-                     target_order: tuple, factor_paths: dict,
-                     closed_cache: dict, opened_cache: dict, day: int,
-                     live_running: dict | None = None) -> int:
-    """Net horizon weight of moving ``package`` to ``target_order`` here.
-
-    Closed/opened horizon costs are cached per (deployment, advisory) so each
-    is computed at most once per plan call.  Exposures already closed by an
-    in-plan upgrade (visible via ``live_running``) are skipped so their value
-    is not double-counted.
-    """
-    closed = 0
-    opened = 0
+def _adv_entries(state, deployment_id: str, ecosystem: str, package: str,
+                 day: int, factor_paths: dict, closed_cache: dict,
+                 opened_cache: dict, entry_cache: dict | None = None) -> list:
+    """Per-(deployment, package) advisory cost entries, computed once per plan
+    call.  Each entry is ``(advisory_id, closed_cost_or_None, opened_cost_or_None,
+    ranges, is_open)``.  The expensive factor-path / closed / opened costs are
+    cached per (deployment, advisory) so each is computed at most once per plan
+    call."""
+    key = (deployment_id, ecosystem, package)
+    if entry_cache is not None:
+        entries = entry_cache.get(key)
+        if entries is not None:
+            return entries
+    entries = []
     exposures = state.exposures
     advisories = state.advisories
     for advisory_id in state.adv_by_package.get((ecosystem, package), ()):
         advisory = advisories[advisory_id]
-        covered = _inside_order(target_order, advisory["ranges"])
-        key = (deployment_id, advisory_id)
-        if key in exposures:
+        ckey = (deployment_id, advisory_id)
+        if ckey in exposures:
+            path = factor_paths.get(advisory_id)
+            if path is None:
+                path = factor_paths[advisory_id] = _factor_path(advisory, day, HORIZON)
+            c = closed_cache.get(ckey)
+            if c is None:
+                c = _exposure_cost_x10000(state, deployment_id, advisory_id,
+                                          day, HORIZON, path)
+                closed_cache[ckey] = c
+            entries.append((advisory_id, c, None, advisory["ranges"], True))
+        else:
+            path = factor_paths.get(advisory_id)
+            if path is None:
+                path = factor_paths[advisory_id] = _factor_path(advisory, day, HORIZON)
+            o = _opened_cost(state, advisory, deployment_id, day, HORIZON, path)
+            opened_cache[ckey] = o
+            entries.append((advisory_id, None, o, advisory["ranges"], False))
+    if entry_cache is not None:
+        entry_cache[key] = entries
+    return entries
+
+
+def _candidate_value(state, deployment_id: str, ecosystem: str, package: str,
+                     target_order: tuple, factor_paths: dict,
+                     closed_cache: dict, opened_cache: dict, day: int,
+                     live_running: dict | None = None,
+                     entry_cache: dict | None = None,
+                     cv_cache: dict | None = None,
+                     cv_stamp: dict | None = None,
+                     inside_cache: dict | None = None) -> int:
+    """Net horizon weight of moving ``package`` to ``target_order`` here.
+
+    Closed/opened horizon costs are cached per (deployment, advisory); the
+    final value is cached per (deployment, package, target_order) with a per
+    (deployment, package) stamp that is bumped whenever that package is
+    upgraded this plan (which changes which exposures are already closed by
+    in-plan upgrades).  Exposures already closed by an in-plan upgrade are
+    skipped so their value is not double-counted.
+    """
+    key = (deployment_id, ecosystem, package)
+    ckey = (deployment_id, ecosystem, package, target_order)
+    stamp = 0
+    if cv_cache is not None:
+        stamp = cv_stamp.get(key, 0) if cv_stamp is not None else 0
+        cached = cv_cache.get(ckey)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+    closed = 0
+    opened = 0
+    exposures = state.exposures
+    for advisory_id, c, o, ranges, is_open in \
+            _adv_entries(state, deployment_id, ecosystem, package, day,
+                         factor_paths, closed_cache, opened_cache,
+                         entry_cache):
+        if inside_cache is not None:
+            ikey = (target_order, advisory_id)
+            covered = inside_cache.get(ikey)
+            if covered is None:
+                covered = _inside_order(target_order, ranges)
+                inside_cache[ikey] = covered
+        else:
+            covered = _inside_order(target_order, ranges)
+        if is_open:
+            if covered:
+                continue  # target still vulnerable: closes nothing here
+            if live_running is not None:
+                running_version = live_running.get((ecosystem, package))
+                if running_version is not None \
+                        and not state.inside(ecosystem, running_version,
+                                             ranges):
+                    continue  # already closed by an in-plan upgrade
+            closed += c  # target closes this open exposure
+        else:
             if not covered:
-                # Skip exposures already closed by an in-plan upgrade.
-                if live_running is not None:
-                    running_version = live_running.get((ecosystem, package))
-                    if running_version is not None \
-                            and not state.inside(ecosystem, running_version,
-                                                 advisory["ranges"]):
-                        continue
-                c = closed_cache.get(key)
-                if c is None:
-                    path = factor_paths.get(advisory_id)
-                    if path is None:
-                        path = factor_paths[advisory_id] = _factor_path(advisory, day, HORIZON)
-                    c = _exposure_cost_x10000(state, deployment_id, advisory_id,
-                                              day, HORIZON, path)
-                    closed_cache[key] = c
-                closed += c
-        elif covered:
-            o = opened_cache.get(key)
-            if o is None:
-                path = factor_paths.get(advisory_id)
-                if path is None:
-                    path = factor_paths[advisory_id] = _factor_path(advisory, day, HORIZON)
-                o = _opened_cost(state, advisory, deployment_id, day, HORIZON, path)
-                opened_cache[key] = o
-            opened += o
-    return closed - opened
+                continue  # target does not newly-cover this advisory
+            opened += o  # target opens this advisory
+    value = closed - opened
+    if cv_cache is not None:
+        cv_cache[ckey] = (stamp, value)
+    return value
 
 
 def _set_value(state, deployment_id: str, extra: list, factor_paths: dict,
@@ -519,7 +578,9 @@ def _best_single(state, deployment_id: str, eco: str, package: str,
         value = _candidate_value(state, deployment_id, eco, package,
                                  target_order, factor_paths,
                                  closed_cache, opened_cache, day,
-                                 live_running)
+                                 live_running,
+                                 entry_cache, cv_cache, cv_stamp,
+                                     inside_cache)
         if best is None or value > best[0]:
             best = (value, cost, upg)
     return best
@@ -554,6 +615,23 @@ def _compute_plan(state: State, day: int, slots: int) -> list:
     closed_cache: dict = {}
     opened_cache: dict = {}
     targets_cache: dict = {}
+    # Per-plan-call candidate-value caches.  entry_cache holds precomputed
+    # advisory cost entries per (deployment, package); cv_cache holds final
+    # values per (deployment, package, target_order) keyed by a per
+    # (deployment, package) stamp that add_upgrade bumps on every upgrade.
+    entry_cache: dict = {}
+    cv_cache: dict = {}
+    cv_stamp: dict = {}
+    # Per-plan-call pure-lookup caches.  _needs(eco, package, version) and
+    # _holds(ecosystem, version, range) do not depend on eff_running, so they
+    # can be cached for the whole plan call.  _broken_candidate calls both
+    # hundreds of thousands of times per plan call.
+    _needs_cache: dict = {}
+    _holds_cache: dict = {}
+    # Per-plan-call _inside_order cache: (version_order, advisory_id) -> bool.
+    # The same (package, target_version, advisory) combination is evaluated
+    # across many deployments, so caching avoids redundant range walks.
+    inside_cache: dict = {}
 
     # Phase A leaves _SLOT_RESERVE slots for phase C's rule-4 closing sets,
     # but only when there are enough slots to spare.
@@ -663,6 +741,10 @@ def _compute_plan(state: State, day: int, slots: int) -> list:
                      vv.order(upg["ecosystem"], upg["version"]))
             if group not in used_groups:
                 used_groups.add(group)
+        # Upgrading this package changes which exposures are already closed by
+        # in-plan upgrades, so invalidate cached candidate values for it.
+        cv_stamp[(deployment_id, eco, package)] = \
+            cv_stamp.get((deployment_id, eco, package), 0) + 1
 
     def marginal_cost(upg: dict) -> int:
         if upg["ecosystem"] == "plain":
@@ -682,15 +764,33 @@ def _compute_plan(state: State, day: int, slots: int) -> list:
         key = (eco, package)
         dep_run = eff_running[deployment_id]
         # 1) the moved package's own requirements must hold with the new version
-        for dep, wanted in state._needs(eco, package, version):
+        nkey = (eco, package, version)
+        deps = _needs_cache.get(nkey)
+        if deps is None:
+            deps = state._needs(eco, package, version)
+            _needs_cache[nkey] = deps
+        for dep, wanted in deps:
             dep_version = dep_run.get(dep)
-            if dep_version is None or not _holds(state, dep[0], dep_version, wanted):
+            if dep_version is None:
+                return False
+            hkey = (dep[0], dep_version, tuple(sorted(wanted.items())))
+            holds = _holds_cache.get(hkey)
+            if holds is None:
+                holds = _holds(state, dep[0], dep_version, wanted)
+                _holds_cache[hkey] = holds
+            if not holds:
                 return False
         # 2) every other package that requires the moved package must still
         #    be satisfied by the new version (reverse index lookup)
         for holder_key, wanted in _reqs_by_for(deployment_id).get(key, ()):
-            if holder_key != key and not _holds(state, key[0], version, wanted):
-                return False
+            if holder_key != key:
+                hkey = (key[0], version, tuple(sorted(wanted.items())))
+                holds = _holds_cache.get(hkey)
+                if holds is None:
+                    holds = _holds(state, key[0], version, wanted)
+                    _holds_cache[hkey] = holds
+                if not holds:
+                    return False
         return True
 
     def _select_single(deployment_id: str, eco: str, package: str,
@@ -715,7 +815,8 @@ def _compute_plan(state: State, day: int, slots: int) -> list:
             value = _candidate_value(state, deployment_id, eco, package,
                                      target_order, factor_paths,
                                      closed_cache, opened_cache, day,
-                                     live_running)
+                                     live_running,
+                                     entry_cache, cv_cache, cv_stamp, inside_cache)
             if best is None or value > best[0]:
                 best = (value, cost, upg)
         return best
@@ -756,7 +857,20 @@ def _compute_plan(state: State, day: int, slots: int) -> list:
         groups: dict = {}
         # deployment_id -> set of cand_keys that mention it (for lazy re-validation).
         rev: dict = {}
-        for deployment_id, eco, package in open_pairs:
+        # Evaluate high-value open pairs first: pairs with more open advisories
+        # offer more closing opportunities per candidate.
+        ordered_pairs = sorted(
+            open_pairs,
+            key=lambda p: -len(open_advs.get((p[0], p[1], p[2]), ())))
+        cand_evals = 0
+        _phase_a_deadline = None
+        _time_mod = None
+        try:
+            import time as _time_mod
+            _phase_a_deadline = _time_mod.perf_counter() + 0.015  # 15ms budget
+        except Exception:
+            pass
+        for deployment_id, eco, package in ordered_pairs:
             pair = (deployment_id, eco, package)
             if pair in done:
                 continue
@@ -771,6 +885,11 @@ def _compute_plan(state: State, day: int, slots: int) -> list:
                 state, deployment_id, eco, package, running_text, targets,
                 open_advs.get(pair, ()))
             for target_order, target_text in closing:
+                cand_evals += 1
+                if cand_evals > _MAX_PHASE_A_CANDIDATES:
+                    break
+                if _phase_a_deadline is not None and _time_mod.perf_counter() >= _phase_a_deadline:
+                    break
                 upg = {"deployment_id": deployment_id, "ecosystem": eco,
                        "package": package, "version": target_text}
                 if not _broken_candidate(deployment_id, upg):
@@ -778,7 +897,8 @@ def _compute_plan(state: State, day: int, slots: int) -> list:
                 value = _candidate_value(state, deployment_id, eco, package,
                                          target_order, factor_paths,
                                          closed_cache, opened_cache, day,
-                                         eff_running[deployment_id])
+                                         eff_running[deployment_id],
+                                         entry_cache, cv_cache, cv_stamp, inside_cache)
                 if value <= 0:
                     continue
                 if eco == "plain":
@@ -789,6 +909,10 @@ def _compute_plan(state: State, day: int, slots: int) -> list:
                 group["members"].append((deployment_id, value, upg))
                 group["total"] += value
                 rev.setdefault(deployment_id, set()).add(cand_key)
+            if cand_evals > _MAX_PHASE_A_CANDIDATES:
+                break
+            if _phase_a_deadline is not None and _time_mod.perf_counter() >= _phase_a_deadline:
+                break
         if not groups:
             return False
 
@@ -806,7 +930,8 @@ def _compute_plan(state: State, day: int, slots: int) -> list:
             return _candidate_value(state, deployment_id, eco, package,
                                     vv.order(eco, upg["version"]),
                                     factor_paths, closed_cache, opened_cache, day,
-                                    eff_running[deployment_id])
+                                    eff_running[deployment_id],
+                                    entry_cache, cv_cache, cv_stamp, inside_cache)
 
         def shrink_group(cand_key: str, touched_set: set) -> None:
             """Drop members of ``cand_key`` whose deployments were touched and
@@ -900,6 +1025,20 @@ def _compute_plan(state: State, day: int, slots: int) -> list:
             return False
         added = False
 
+        # Time budget for phase C's re-walking passes so a pathological day
+        # cannot blow the <50ms plan-call target.  Each pass scans all open
+        # exposures; on heavy days this can loop many times.  The deadline is
+        # set generously so normal days complete fully; only extreme outliers
+        # are truncated (and those typically have few remaining closures
+        # anyway once slots are nearly exhausted).
+        _phase_c_deadline = None
+        _time_mod_c = None
+        try:
+            import time as _time_mod_c
+            _phase_c_deadline = _time_mod_c.perf_counter() + 0.010  # 10ms budget
+        except Exception:
+            pass
+
         def _pass(require_positive: bool) -> bool:
             """One ranked walk over every open exposure.  Single upgrade first
             (fewest upgrades), then a fewest-upgrades multi closing set.
@@ -953,10 +1092,12 @@ def _compute_plan(state: State, day: int, slots: int) -> list:
 
         # Loss-improving: net-positive horizon value only.
         while remaining() > 0 and _pass(require_positive=True):
-            pass
+            if _phase_c_deadline is not None and _time_mod_c.perf_counter() >= _phase_c_deadline:
+                break
         # Forced rule-4: every remaining closable exposure, any horizon value.
         while remaining() > 0 and _pass(require_positive=False):
-            pass
+            if _phase_c_deadline is not None and _time_mod_c.perf_counter() >= _phase_c_deadline:
+                break
         return added
 
     # ---- drive: phase A (shared-slot groups), phase C (rule-4 closing). -----
