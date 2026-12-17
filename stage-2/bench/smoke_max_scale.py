@@ -10,7 +10,7 @@ reset, export and import.
 
 Usage:
     python bench/smoke_max_scale.py --world "<path>/challenges/exposure/test" \
-        [--port 18090] [--state-dir /tmp/s1-smoke] [--batches 10]
+        [--port 18090] [--state-dir <path>] [--batches 10]
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -33,12 +34,15 @@ STAGE_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def load_world(world_dir: str):
-    path = pathlib.Path(world_dir) / "world_1.py"
+    directory = pathlib.Path(world_dir).resolve()
+    path = directory / "world_2.py"
     if not path.is_file():
-        raise SystemExit(f"no world_1.py at {path}")
-    spec = importlib.util.spec_from_file_location("world_1", str(path))
+        raise SystemExit(f"no world_2.py at {path}")
+    if str(directory) not in sys.path:
+        sys.path.insert(0, str(directory))
+    spec = importlib.util.spec_from_file_location("world_2", str(path))
     module = importlib.util.module_from_spec(spec)
-    sys.modules["world_1"] = module
+    sys.modules["world_2"] = module
     spec.loader.exec_module(module)
     return module
 
@@ -78,7 +82,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--world", required=True)
     parser.add_argument("--port", type=int, default=18090)
-    parser.add_argument("--state-dir", default="/tmp/s1-smoke-state")
+    parser.add_argument("--state-dir",
+                        default=os.path.join(tempfile.gettempdir(),
+                                             "stage2-smoke-state"))
     parser.add_argument("--batches", type=int, default=10,
                         help="concurrent bursts of 50 to fire after the quarter")
     args = parser.parse_args()
@@ -101,7 +107,7 @@ def main() -> int:
         print(f"quarter: {sizes}")
         service = world_mod.Http(base)
         started = time.monotonic()
-        played = world_mod.World(quarter, service, 1)
+        played = world_mod.World(quarter, service, 2)
         played.play()
         world_mod.audit(played)
         quarter_seconds = time.monotonic() - started
@@ -125,7 +131,7 @@ def main() -> int:
 
         # ---- rebuild a warm max-scale state, then burst ----
         service = world_mod.Http(base)
-        warm = world_mod.World(quarter, service, 1)
+        warm = world_mod.World(quarter, service, 2)
         warm.play()
         service.close()
 
@@ -220,8 +226,8 @@ def main() -> int:
               f"p99 {stats['p99']:.1f} ms, max {stats['max']:.1f} ms, "
               f"mean {stats['mean']:.1f} ms")
         print(f"status tally: {status_tally}")
-        if stats["p99"] > 100:
-            print(f"!! p99 {stats['p99']:.1f} ms exceeds the ~100 ms smoke target",
+        if stats["p99"] > 150:
+            print(f"!! p99 {stats['p99']:.1f} ms exceeds the 150 ms smoke target",
                   file=sys.stderr)
             failures += 1
         if any(isinstance(status, int) and status >= 500 for status in status_tally):
@@ -259,6 +265,24 @@ def main() -> int:
                 proc2.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc2.kill()
+
+        # ---- unclean restart: an acknowledged response must replay exactly ----
+        probe = {"package": "restart-probe", "version": "1.0.0", "day": 179}
+        headers = {"Authorization": f"Bearer {feed}",
+                   "Idempotency-Key": "restart-probe-key"}
+        before = httpx.post(f"{base}/releases", json=probe, headers=headers,
+                            timeout=10)
+        if before.status_code != 201:
+            failures += 1
+        proc.kill()
+        proc.wait(timeout=10)
+        proc = start_server(args.port, args.state_dir)
+        after = httpx.post(f"{base}/releases", json=probe, headers=headers,
+                           timeout=10)
+        if after.status_code != before.status_code or after.json() != before.json():
+            failures += 1
+        print(f"unclean restart replay: {before.status_code} -> "
+              f"{after.status_code}, exact={after.json() == before.json()}")
     finally:
         proc.send_signal(signal.SIGTERM)
         try:

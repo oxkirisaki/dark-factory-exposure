@@ -268,6 +268,68 @@ def test_snapshot_boundary_skips_lines_the_snapshot_already_covered(tmp_path):
     assert call(again, "GET", "/exposures", OPS)[0] == 200
 
 
+def test_snapshot_cannot_truncate_a_concurrently_acknowledged_batch(tmp_path,
+                                                                  monkeypatch):
+    """A snapshot and a request may overlap, but the request must survive.
+
+    The snapshot deliberately pauses after capturing its state.  With the old
+    capture-then-truncate sequence, the request appended to the journal while
+    the snapshot was paused and the later truncation silently discarded that
+    acknowledged batch.
+    """
+    state = attach(tmp_path)
+    reset(state)
+
+    snapshot_started = threading.Event()
+    finish_snapshot = threading.Event()
+    original_atomic_write = persist._atomic_write
+
+    def pausing_atomic_write(path, data, fsync=True):
+        if path == state.journal.snapshot_path and not snapshot_started.is_set():
+            snapshot_started.set()
+            assert finish_snapshot.wait(5)
+        return original_atomic_write(path, data, fsync=fsync)
+
+    monkeypatch.setattr(persist, "_atomic_write", pausing_atomic_write)
+
+    snapshot_thread = threading.Thread(
+        target=state.journal._take_snapshot, args=(state,))
+    snapshot_thread.start()
+    assert snapshot_started.wait(5)
+
+    mutation_done = threading.Event()
+    mutation_result = []
+
+    def mutate():
+        mutation_result.append(call(state, "POST", "/releases", FEED,
+                                    {"package": "libafter", "version": "1.0.0",
+                                     "day": 1}, "during-snapshot"))
+        mutation_done.set()
+
+    mutation_thread = threading.Thread(target=mutate)
+    mutation_thread.start()
+    # A safe implementation holds the state lock, so the mutation waits.  The
+    # old implementation lets it complete during this pause and then loses it.
+    mutation_done.wait(0.2)
+    finish_snapshot.set()
+    snapshot_thread.join(5)
+    mutation_thread.join(5)
+
+    assert not snapshot_thread.is_alive()
+    assert not mutation_thread.is_alive()
+    assert mutation_result == [(201, {"release": {"ecosystem": "plain",
+                                                 "package": "libafter",
+                                                 "version": "1.0.0", "day": 1}})]
+    crash(state)
+
+    revived = attach(tmp_path)
+    assert ("plain", "libafter") in revived.releases
+    assert revived.watermark == 1
+    assert call(revived, "POST", "/releases", FEED,
+                {"package": "libafter", "version": "1.0.0", "day": 1},
+                "during-snapshot") == mutation_result[0]
+
+
 def test_export_import_across_stores_and_tamper_rejected(tmp_path):
     source = attach(tmp_path / "src")
     reset(source)

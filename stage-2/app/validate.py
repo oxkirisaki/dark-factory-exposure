@@ -107,10 +107,14 @@ def as_ecosystem(value: object, field: str = "ecosystem") -> str:
 
 
 def ecosystem_of(body: dict, field: str = "ecosystem") -> str:
-    """The ecosystem named by a package-carrying body; omitted means plain."""
-    if field not in body:
+    """The ecosystem named by a package-carrying body; omitted means plain.
+
+    ``field`` is the diagnostic label for nested package entries.  The JSON
+    key itself is always ``ecosystem``.
+    """
+    if "ecosystem" not in body:
         return "plain"
-    return as_ecosystem(body[field], field)
+    return as_ecosystem(body["ecosystem"], field)
 
 
 def version_order(ecosystem: str, text: object, field: str = "version") -> tuple:

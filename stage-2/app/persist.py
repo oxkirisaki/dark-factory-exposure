@@ -15,11 +15,10 @@ import hashlib
 import json
 import os
 import threading
-import time
 
 from . import validate as vd
 from . import versions as vv
-from .core import State, canonical
+from .core import State
 
 MARKER = "exposure-stage2-exposure-service"
 FORMAT_VERSION = 2
@@ -150,14 +149,16 @@ def load_payload(state: State, payload: dict):
     }, "state")
     state.watermark = vd.as_int(payload["watermark"], "watermark", low=0)
 
-    _check_object(payload["teams"], set(), set(), "teams")
+    if not isinstance(payload["teams"], dict):
+        raise vd.Invalid("teams must be an object")
     for team_id, row in payload["teams"].items():
         _check_object(row, {"team_id", "token"}, {"team_id", "token"}, "team")
         checked_id = vd.as_id(row["team_id"], "team_id")
         presented = vd.as_nonempty_str(row["token"], "token")
         state.teams[checked_id] = {"team_id": checked_id, "token": presented}
 
-    _check_object(payload["deployments"], set(), set(), "deployments")
+    if not isinstance(payload["deployments"], dict):
+        raise vd.Invalid("deployments must be an object")
     for deployment_id, row in payload["deployments"].items():
         _check_object(row, {"deployment_id", "team_id", "settings", "running",
                              "last_scan_day"},
@@ -221,7 +222,8 @@ def load_payload(state: State, payload: dict):
         state.releases[key] = entries
         state.release_texts[key] = texts
 
-    _check_object(payload["advisories"], set(), set(), "advisories")
+    if not isinstance(payload["advisories"], dict):
+        raise vd.Invalid("advisories must be an object")
     for advisory_id, row in payload["advisories"].items():
         _check_object(row, {"advisory_id", "ecosystem", "package", "ranges", "severity",
                              "likelihood", "published_day", "exploited_day"},
@@ -320,7 +322,8 @@ def load_payload(state: State, payload: dict):
         raise vd.Invalid("tokens_held must be a list")
     for token in payload["tokens_held"]:
         state.tokens_held.add(vd.as_nonempty_str(token, "token"))
-    _check_object(payload["caller_tokens"], set(), set(), "caller_tokens")
+    if not isinstance(payload["caller_tokens"], dict):
+        raise vd.Invalid("caller_tokens must be an object")
     for scope, presented in payload["caller_tokens"].items():
         presented = vd.as_nonempty_str(presented, "token")
         state.caller_tokens[scope] = presented
@@ -373,27 +376,19 @@ class Journal:
         self.fh = open(self.path, "ab+")
         self.offset = os.fstat(self.fh.fileno()).st_size
         self._state = None
-        self._snapshot_pending = threading.Event()
+        self._io_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._closed = False
         self._worker = threading.Thread(target=self._loop, daemon=True,
                                         name="journal-fsync")
         self._worker.start()
 
     def _loop(self):
-        while True:
-            time.sleep(FSYNC_PERIOD)
-            try:
-                os.fsync(self.fh.fileno())
-            except (OSError, ValueError):
-                pass
-            if self._snapshot_pending.is_set():
-                self._snapshot_pending.clear()
+        while not self._stop.wait(FSYNC_PERIOD):
+            with self._io_lock:
                 try:
-                    fd = os.open(self.snapshot_path, os.O_RDONLY)
-                    try:
-                        os.fsync(fd)
-                    finally:
-                        os.close(fd)
-                except OSError:
+                    os.fsync(self.fh.fileno())
+                except (OSError, ValueError):
                     pass
             state = self._state
             if state is not None and self.since_snapshot >= SNAPSHOT_EVERY:
@@ -403,25 +398,63 @@ class Journal:
                     pass
 
     def _take_snapshot(self, state: State):
+        """Snapshot and truncate without losing a concurrently appended batch.
+
+        The state lock is always acquired before the journal I/O lock.  Request
+        mutations use the same order, so no batch can be appended between the
+        snapshot's captured sequence and the journal truncation.
+        """
         with state.lock:
-            payload = state_payload(state)
-            base = self.seq
-            offset = self.offset
-        data = json.dumps({"base_seq": base, "state": payload},
+            with self._io_lock:
+                self._write_snapshot(state)
+
+    def _write_snapshot(self, state: State):
+        if self._closed:
+            raise ValueError("journal is closed")
+        payload = state_payload(state)
+        data = json.dumps({"base_seq": self.seq, "state": payload},
                           separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        # The snapshot is durable before the journal is truncated.  If the
+        # process dies between these operations, startup skips the older WAL
+        # lines covered by the snapshot.
         _atomic_write(self.snapshot_path, data, fsync=True)
-        with state.lock:
-            self.fh.truncate(offset)
-            self.fh.flush()
-            self.since_snapshot = 0
+        self.fh.truncate(0)
+        self.fh.flush()
+        try:
+            os.fsync(self.fh.fileno())
+        except (OSError, ValueError):
+            pass
+        self.offset = 0
+        self.since_snapshot = 0
 
     def close(self):
-        try:
-            self.fh.close()
-        except OSError:
-            pass
+        if self._closed:
+            return
+        self._stop.set()
+        self._worker.join()
+        self._state = None
+        with self._io_lock:
+            self._closed = True
+            try:
+                self.fh.close()
+            except OSError:
+                pass
 
     def append(self, mutations: list, idem: dict):
+        state = self._state
+        if state is None:
+            with self._io_lock:
+                self._append(mutations, idem)
+            return
+        # Match _take_snapshot's lock order.  RLock makes this safe when the
+        # caller already owns the state lock for the in-memory mutation.
+        with state.lock:
+            with self._io_lock:
+                self._append(mutations, idem)
+
+    def _append(self, mutations: list, idem: dict):
+        if self._closed:
+            raise ValueError("journal is closed")
         self.seq += 1
         line = json.dumps({"seq": self.seq, "m": mutations, "idem": idem},
                           separators=(",", ":"), ensure_ascii=True)
@@ -432,15 +465,9 @@ class Journal:
         self.since_snapshot += 1
 
     def snapshot(self, state: State):
-        payload = state_payload(state)
-        data = json.dumps({"base_seq": self.seq, "state": payload},
-                          separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-        _atomic_write(self.snapshot_path, data, fsync=False)
-        self._snapshot_pending.set()
-        self.fh.truncate(0)
-        self.fh.flush()
-        self.offset = 0
-        self.since_snapshot = 0
+        with state.lock:
+            with self._io_lock:
+                self._write_snapshot(state)
 
     def replay(self, state: State):
         base = 0

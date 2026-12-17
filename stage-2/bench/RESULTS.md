@@ -1,121 +1,119 @@
-# Stage 1 benchmark and design evidence
+# Stage 2 benchmark and design evidence
 
-## Optimizer vs the §14 starting policy
+## Optimizer versus the Stage-2 starting policy
 
-Method: `bench/compare.py` plays seeded quarters of the official simulator
-(`world_1.py`) against the service's own state machine — in process, through
-the same `dispatch()` the HTTP layer uses — twice per seed, once with the
-stage-1 planner (`app/planner.py`) and once with the §14 policy implemented
-verbatim in the bench (weight-ranked greedy, oldest closer per advisory).
-The world keeps the truth and audits the service every day (fabrication rule,
-plan legality, plan maximality), so every completed run is also a correctness
-proof of that quarter. The metric is the quarter's loss (§11.3); the baseline
-is the floor (score 0 in `held.py`'s terms).
+`bench/compare.py` plays seeded quarters of the official Stage-2 simulator
+(`world_2.py`) against the service's own state machine, in process through the
+same `dispatch()` used by the HTTP layer. Each seed is played twice: once with
+`app/planner.py` and once with the Stage-2 starting policy implemented in the
+benchmark. The simulator audits every day for fabricated state, illegal plans,
+and missing legal upgrades, so each completed quarter is also a state-machine
+correctness check.
 
-Default sizes (200 deployments, 8 teams, 60 packages, 400 advisories, 90
-days), seeds 1-12:
+The default quarter has 200 deployments, 8 teams, 60 packages, 400 advisories,
+and 90 days. Seeds 1-8 produced:
 
-| seed | baseline loss | stage-1 loss | reduction |
-|-----:|--------------:|-------------:|----------:|
-| 1  | 71,929,400 | 41,980,578 | 41.6% |
-| 2  | 71,666,129 | 33,082,658 | 53.8% |
-| 3  | 79,355,806 | 37,666,432 | 52.5% |
-| 4  | 65,829,032 | 35,357,639 | 46.3% |
-| 5  | 69,922,675 | 28,386,475 | 59.4% |
-| 6  | 60,184,221 | 26,798,481 | 55.5% |
-| 7  | 80,301,721 | 39,664,759 | 50.6% |
-| 8  | 59,820,337 | 31,376,805 | 47.5% |
-| 9  | 67,801,543 | 27,890,970 | 58.9% |
-| 10 | 64,951,745 | 35,796,631 | 44.9% |
-| 11 | 73,894,441 | 42,560,055 | 42.4% |
-| 12 | 82,935,108 | 37,306,461 | 55.0% |
-| **total** | **848,592,158** | **417,867,944** | **50.8%** |
+| seed | starting-policy loss | Stage-2 loss | reduction |
+|-----:|---------------------:|-------------:|----------:|
+| 1 | 86,292,676 | 42,009,876 | 51.3% |
+| 2 | 33,545,621 | 16,179,404 | 51.8% |
+| 3 | 54,541,659 | 20,667,834 | 62.1% |
+| 4 | 59,667,185 | 17,614,478 | 70.5% |
+| 5 | 59,748,301 | 23,393,064 | 60.8% |
+| 6 | 34,049,282 | 15,951,762 | 53.2% |
+| 7 | 57,393,453 | 25,535,090 | 55.5% |
+| 8 | 53,939,735 | 20,979,716 | 61.1% |
+| **total** | **439,177,912** | **182,331,224** | **58.5%** |
 
-12 seeds better, 0 ties, 0 worse.
+All 8 seeds were better, with no ties or regressions. A broader run of seeds
+9-32 was also better on all 24 seeds: 1,404,085,764 baseline loss versus
+584,158,384 Stage-2 loss, a 58.4% reduction. Across seeds 1-32, the aggregate
+reduction was 58.4%, with 32 wins, 0 ties, and 0 losses.
 
-Largest quarter inside the spec's data volume (300 deployments, 20 teams, 100
-packages, 600 advisories, 180 days), seeds 21-22: baseline 544,910,980 vs
-stage-1 228,961,715 — **58.0% reduction**, both seeds better.
+At the maximum quarter size (300 deployments, 20 teams, 100 packages, 600
+advisories, 180 days), seeds 1-2 reduced loss from 368,483,557 to 130,800,923,
+a 64.5% improvement. Both maximum-scale seeds were better.
 
-### What beats the baseline
+The slowest measured normal-quarter plan call was 42.6 ms in the recorded
+1-8 run. A separate isolated pass over seeds 1-32 measured 41.1 ms maximum.
+The maximum-scale comparison also measured a 42.6 ms Stage-2 plan maximum.
 
-1. **Multi-closure targeting.** One upgrade per (deployment, package) can
-   close every advisory on that package whose ranges exclude the target
-   version. For each eligible pair the planner evaluates every released
-   version newer than the running one and picks the highest-value target:
-   the horizon cost of the open exposures it closes, minus the horizon cost
-   of any new exposure the version would open (a version inside another
-   advisory's range opens one on the next scan — the baseline's oldest-closer
-   rule walks into that trap and leaves the sibling advisory open).
-2. **Forward-looking ranking.** Each exposure is scored by its total weight
-   over a 6-day horizon with the exact factors (§11: exploited ×10 once
-   flagged, overdue ×5 past fix_by) plus the expected exploitation of
-   unflagged advisories derived from likelihood and publication day. Pure
-   greedy-max-weight-now cannot see the ×5/×10 escalation coming.
-3. **Exact daily allocation.** Upgrades live on disjoint (deployment,
-   package) pairs and each costs one slot, so the day's reduction is
-   maximised by taking the highest-value pairs first — no sequential-greedy
-   waste. Rule 4 holds in both branches: when closable pairs are fewer than
-   the slots, every one is taken (so no further legal upgrade would close an
-   open exposure); when demand exceeds the slots, the plan fills them.
+### What beats the starting policy
 
-A loss-composition diagnosis (seeds 1-3) puts the remaining loss at 69-75%
-forced (deployments outside their windows — physically unplannable), 2-3%
-unclosable (waiting on an announced fix release), and 23-28% slot starvation
-(demand above 36/12 slots); rank misses and wrong targets are 0%. Two
-refinements were measured and rejected: weighting starvation cost by the
-deployment's next-window gap (−8 points — the multiplier inverts the priority
-of high-weight daily-window deployments) and longer horizons (10-45 days all
-score below 6).
+1. **Ecosystem-correct target selection.** Every comparison uses the grammar
+   and total order of the package's ecosystem. Equal versions remain equal even
+   when their text differs, and every record retains the spelling supplied by
+   the originating request.
+2. **Multi-closure targeting.** The planner evaluates all released, newer,
+   non-yanked targets for each open `(deployment, package)` pair. It scores the
+   horizon cost closed by a target minus the horizon cost of any different
+   advisory that the target would open.
+3. **Forward-looking ranking.** Exposure value is the exact criticality and
+   severity weight over a 6-day horizon, including exploitation and overdue
+   escalation. This avoids postponing an exposure that is about to become much
+   more expensive.
+4. **Exact shared-slot allocation.** A non-`plain` package upgraded to one
+   version shares one slot across all affected deployments. Every `plain`
+   upgrade consumes its own slot. Frozen deployments and yanked targets are
+   excluded before allocation.
+5. **Package identity everywhere.** Internal indexes use `(ecosystem, package)`,
+   so the same package name in two ecosystems has independent releases,
+   advisories, scans, exposures, and plans.
 
-## Latency and resource budgets at max scale
+## Exactness and compatibility
 
-`bench/smoke_max_scale.py` (real HTTP service, real quarter):
+- `app/versions.py` mirrors the official `world_2.py` parsers and orders for
+  `plain`, `wren`, `heron`, and `crane`, including semantic equality and the
+  64-character limit.
+- The Stage-2 test suite covers all four grammars, ecosystem identity,
+  ecosystem-filtered exposures, yanks, freezes, shared slots, Stage-1 import,
+  restart durability, and the offline dashboard contract.
+- A Stage-1 export is checksum-validated before conversion. Every package
+  becomes `plain`; its watermark, tokens, state, idempotency records, and exact
+  completed response bodies are retained.
 
-- 180-day max quarter played over HTTP: 10,540 requests in ~23 s, audited
-  clean; slowest single request 211 ms (limit 1 s).
-- Barrier-synchronized bursts of 50 concurrent requests (the harness's own
-  pattern), mixed reads and mutations on the warmed max-scale state:
-  p50 53 ms, p95 85 ms, p99 97 ms, max 108 ms; no 5xx, no unexpected status.
-- Reset at max scale: 0.02 s (budget 10 s). Export: 0.24 s / 6.2 MiB
-  (budget 1 s). Import: 0.45 s (budget 10 s).
-- Start-to-healthy: single-digit seconds (state replay is milliseconds at
-  this volume; the snapshot bounds the journal at 2,048 batches).
+## Latency at maximum scale
 
-## Durability design and the one deliberate trade-off
+`bench/smoke_max_scale.py` runs the largest quarter in the Stage-2 data limit
+(300 deployments, 20 teams, 100 packages, 600 advisories, 180 days) against the
+real HTTP service. The latest recorded run produced:
 
-State is an in-memory hot path backed by a snapshot plus an append-only
-write-ahead journal: every acknowledged response is one journal line (the
-mutation events plus the idempotency record of the response), written and
-flushed to the OS before the response is sent; a background thread fsyncs the
-journal and any fresh snapshot every 200 ms; snapshots are atomic (tmp +
-rename) and bound the journal; startup replays and never wipes. A torn tail
-(a kill mid-write) is one unparsable line that replay discards batch-by-batch.
+- 13,085 audited HTTP requests in 30.7 s; slowest request 219 ms, below the
+  1 s request limit.
+- 500 requests in ten barrier-synchronized groups of 50: p50 43.1 ms, p95
+  69.4 ms, p99 76.4 ms, max 82.7 ms; no 5xx or unexpected status.
+- Maximum-scale reset in 0.03 s (budget 10 s), export in 0.59 s / 10.9 MiB
+  (budget 1 s), and import in 1.09 s (budget 10 s).
+- An acknowledged request replayed byte-for-byte after the server process was
+  killed without a graceful shutdown.
 
-The trade-off: the flush-before-respond is synchronous, the fsync is not.
-The spec's hard requirement is that state survives "a restart of the container,
-including one that gives the process no chance to shut down" — a killed
-process leaves flushed writes in the kernel's page cache, so the graded kill
-path (`docker restart --signal KILL`) is fully covered, verified under
-concurrent load by `bench/durability_docker.py`. A per-mutation synchronous
-fsync was measured at 200-420 ms on this class of host (overlayfs/WSL2 disk),
-which would blow both the 1 s per-request limit and the ~100 ms p99 budget;
-the background fsync keeps acknowledged state on physical media within a
-bounded window instead. Host-power-loss durability is best-effort; container
-restart durability is exact.
+The HTTP path also caches immutable exposure query pages until the next
+successful mutation. The cache is keyed by caller, deployment, ecosystem,
+limit, and cursor, so authorization and pagination remain isolated.
 
-## The §5.4 /tokens selector (pinned interpretation P1)
+## Durability design
 
-The spec's prose ("exactly one of `role`, `feed` or `scanner`, plus
-`team_id`") contradicts both its own example and the harness, so the harness
-wins, per the handoff:
+The hot path is in memory and indexed. Durability uses an atomic snapshot plus
+an append-only journal. Each acknowledged response is one journal batch
+containing the mutation events and idempotency record; the batch is flushed to
+the OS before the response is sent. A background pass fsyncs the journal every
+200 ms.
 
-- team rotation: `{"team_id": ..., "token": ..., "day": ...}` (the spec's own
-  example; the simulator's team rotations);
-- role rotation: `{"role": "feed"|"scanner", "token": ..., "day": ...}` (the
-  simulator's role rotations; the stage-1 sample test);
-- also accepted: `{"role": "team", "team_id": ...}` and the boolean
-  `{"feed": true}` / `{"scanner": true}` forms the prose mentions.
+Snapshots and journal truncation use one consistent lock order, so a request
+cannot append between a snapshot's captured sequence and its truncation. The
+regression test `test_snapshot_cannot_truncate_a_concurrently_acknowledged_batch`
+pauses a snapshot at that boundary and proves that the concurrent acknowledged
+batch survives restart.
 
-Exactly one selector; two selectors, none, an unknown role, or any unknown
-field is 422. Documented in the commit message as required.
+A torn journal tail is discarded on startup, and lines already covered by a
+snapshot are skipped by sequence number. Reset and import write a durable
+snapshot before truncating the old journal. Container-kill durability is exact;
+host-power-loss durability is best effort within the background fsync window.
+
+## Dashboard
+
+`GET /dashboard` is served by the backend from `stage-2/dashboard/` and loads
+no remote assets. It exposes the required token, open, refresh, error,
+summary, ecosystem-filter, and per-exposure test IDs. Summary and exposure
+elements are created only after a successful operations-token request, and an
+error clears the fleet view before showing the message.

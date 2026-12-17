@@ -50,39 +50,53 @@ def _ef_x100(advisory: dict, day: int) -> int:
     return 100 + (9 * advisory["likelihood"] * ramp) // 1_000_000
 
 
+def _factor_path(advisory: dict, day: int, horizon: int) -> tuple:
+    """Per-day exploitation factors and their prefix sums for one advisory."""
+    values = [_ef_x100(advisory, day + offset) for offset in range(horizon + 1)]
+    prefix = [0]
+    for value in values:
+        prefix.append(prefix[-1] + value)
+    return values, prefix
+
+
+def _window_cost(state, deployment_id: str, severity: int, day: int,
+                 horizon: int, deadline: int, first: int, last: int,
+                 path: tuple) -> int:
+    """Cost for horizon offsets ``first..last`` with exact overdue weighting."""
+    if first > last:
+        return 0
+    values, prefix = path
+    criticality = state.criticality_at(deployment_id, day)
+    count = last - first + 1
+    before_count = deadline - (day + first) + 1
+    before_count = max(0, min(count, before_count))
+    before = prefix[first + before_count] - prefix[first]
+    after = prefix[last + 1] - prefix[first + before_count]
+    # Factors are percentages; late days multiply them by OVERDUE_FACTOR.
+    total = 100 * before + 100 * OVERDUE_FACTOR * after
+    return criticality * severity * total
+
+
 def _exposure_cost_x10000(state, deployment_id: str, advisory_id: str, day: int,
-                          horizon: int) -> int:
+                          horizon: int, path: tuple | None = None) -> int:
     """The exact weight an open exposure accrues over the horizon, scaled."""
     exposure = state.exposures[(deployment_id, advisory_id)]
     advisory = state.advisories[advisory_id]
-    criticality = state.criticality_at(deployment_id, day)
-    severity = advisory["severity"]
-    fix_by = exposure["fix_by"]
-    total = 0
-    for offset in range(horizon + 1):
-        probe = day + offset
-        factor = _ef_x100(advisory, probe)
-        late = OVERDUE_FACTOR * 100 if probe > fix_by else 100
-        total += criticality * severity * factor * late
-    return total
+    if path is None:
+        path = _factor_path(advisory, day, horizon)
+    return _window_cost(state, deployment_id, advisory["severity"], day, horizon,
+                        exposure["fix_by"], 0, horizon, path)
 
 
 def _opened_cost(state, advisory: dict, deployment_id: str, day: int,
-                 horizon: int) -> int:
+                 horizon: int, path: tuple | None = None) -> int:
     """The horizon cost of an exposure a target would newly open."""
     opened = day + 1
     fix_by = opened + band_days(advisory["severity"])
-    criticality = state.criticality_at(deployment_id, day)
-    severity = advisory["severity"]
-    total = 0
-    for offset in range(horizon):
-        probe = opened + offset
-        if probe > day + horizon:
-            break
-        factor = _ef_x100(advisory, probe)
-        late = OVERDUE_FACTOR * 100 if probe > fix_by else 100
-        total += criticality * severity * factor * late
-    return total
+    if path is None:
+        path = _factor_path(advisory, day, horizon)
+    return _window_cost(state, deployment_id, advisory["severity"], day, horizon,
+                        fix_by, 1, horizon, path)
 
 
 def _inside_order(version_order: tuple, ranges: list) -> bool:
@@ -112,6 +126,7 @@ def compute_plan(state, day: int, slots: int) -> list:
         return []
 
     horizon = HORIZON
+    factor_paths = {}
     # (deployment_id, (ecosystem, package)) -> package state
     pairs = {}
     for (deployment_id, advisory_id), _exposure in state.exposures.items():
@@ -127,7 +142,11 @@ def compute_plan(state, day: int, slots: int) -> list:
         entry = pairs.get(pair_key)
         if entry is None:
             entry = pairs[pair_key] = {"version": version, "exposures": []}
-        cost = _exposure_cost_x10000(state, deployment_id, advisory_id, day, horizon)
+        path = factor_paths.get(advisory_id)
+        if path is None:
+            path = factor_paths[advisory_id] = _factor_path(advisory, day, horizon)
+        cost = _exposure_cost_x10000(state, deployment_id, advisory_id, day,
+                                     horizon, path)
         entry["exposures"].append((advisory_id, cost))
 
     # One best target per deployment/package.  A target is legal only when it
@@ -158,8 +177,12 @@ def compute_plan(state, day: int, slots: int) -> list:
             opened_cost = 0
             for _advisory_id, advisory in others:
                 if _inside_order(target_order, advisory["ranges"]):
+                    path = factor_paths.get(_advisory_id)
+                    if path is None:
+                        path = factor_paths[_advisory_id] = _factor_path(
+                            advisory, day, horizon)
                     opened_cost += _opened_cost(state, advisory, deployment_id, day,
-                                                horizon)
+                                                horizon, path)
             value = closed_cost - opened_cost
             candidate = (value, target_order, target_text, deployment_id, ecosystem,
                          package)

@@ -17,6 +17,8 @@ from . import versions as vv
 from .planner import compute_plan
 from .rules import EXPLOITED_FACTOR, OVERDUE_FACTOR, band_days
 
+MAX_EXPOSURE_CACHE_ENTRIES = 256
+
 ERROR_STATUS = {
     "unauthenticated": 401,
     "forbidden": 403,
@@ -104,6 +106,17 @@ class State:
         self.freezes = {}
         self._exp_sorted = None
         self._summary_cache = None
+        self._exposure_query_cache = {}
+
+    @property
+    def release_orders(self) -> dict:
+        """Released versions indexed by package and ecosystem order key.
+
+        The public API keeps the release spelling; this view is convenient for
+        state inspection and backwards-compatible Stage-1 diagnostics.
+        """
+        return {package: {order_key: text for order_key, text in entries}
+                for package, entries in self.releases.items()}
 
     # ---- lookups ---------------------------------------------------------------------------
 
@@ -568,6 +581,7 @@ class State:
     def _finish_keyed(self, scope, idem, path, digest, status, response, events):
         if 200 <= status < 300:
             self._summary_cache = None
+            self._exposure_query_cache.clear()
         self._record_idem(scope, idem, path, digest, status, response)
         journal = list(events)
         journal.append(("idem", {"scope": scope, "key": idem, "path": path,
@@ -742,6 +756,10 @@ class State:
                 if scope != "ops" and self.deployments[deployment_filter]["team_id"] != \
                         scope.split(":", 1)[1]:
                     raise Refused("not_found", f"unknown deployment {deployment_filter}")
+            cache_key = (scope, deployment_filter, ecosystem_filter, limit, cursor)
+            cached = self._exposure_query_cache.get(cache_key)
+            if cached is not None:
+                return 200, cached
             if self._exp_sorted is None:
                 self._exp_sorted = sorted(self.exposures)
             rows = []
@@ -760,10 +778,14 @@ class State:
             if cursor is not None:
                 rows = [row for row in rows if row > cursor]
             page = rows[:limit]
-            return 200, {
+            result = {
                 "exposures": [self.exposure_record(d, a) for d, a in page],
                 "has_more": len(rows) > limit,
             }
+            if len(self._exposure_query_cache) >= MAX_EXPOSURE_CACHE_ENTRIES:
+                self._exposure_query_cache.clear()
+            self._exposure_query_cache[cache_key] = result
+            return 200, result
 
     def _summary(self):
         if self._summary_cache is not None:
@@ -821,7 +843,8 @@ class State:
         for name in ("watermark", "teams", "deployments", "releases", "release_texts",
                      "advisories", "adv_by_package", "exposures", "exposures_by_dep",
                      "plans", "idempotency", "tokens_held", "caller_tokens", "token_owner",
-                     "yanked", "freezes", "_exp_sorted", "_summary_cache"):
+                     "yanked", "freezes", "_exp_sorted", "_summary_cache",
+                     "_exposure_query_cache"):
             setattr(self, name, getattr(new_state, name))
         snapshot_and_truncate(self)
 

@@ -38,7 +38,7 @@ FLEET = {
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage-root", required=True, help="the stage-1 folder")
+    parser.add_argument("--stage-root", required=True, help="the stage folder")
     parser.add_argument("--keep", action="store_true", help="keep the image")
     args = parser.parse_args()
     stage_root = pathlib.Path(args.stage_root).resolve()

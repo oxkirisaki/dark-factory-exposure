@@ -1,28 +1,26 @@
 ﻿#!/usr/bin/env python3
-"""Multi-seed benchmark: the stage-1 planner against the Â§14 starting policy.
+"""Multi-seed Stage-2 benchmark: optimizer against the starting policy.
 
-Plays seeded quarters of the official simulator (`world_1.py`) against the
-service's own state machine â€” in process, through the same `dispatch()` the
-HTTP layer uses â€” with two planner bindings swapped in turn:
+Plays seeded quarters of the official Stage-2 simulator (``world_2.py``)
+against the service's own state machine - in process, through the same
+``dispatch()`` the HTTP layer uses - with two planner bindings swapped in
+turn:
 
-* `mine`     â€” the stage-1 optimizer (app/planner.py);
-* `baseline` â€” the Â§14 starting policy, implemented here verbatim: rank open
-  exposures by weight on the plan day, take them in order, upgrade each
-  deployment's package to the oldest released version newer than the running
-  one that lies outside that advisory's ranges.
+* ``mine``     - the Stage-2 optimizer in ``app/planner.py``;
+* ``baseline`` - the Stage-2 starting policy, implemented here: open
+  exposures are ranked by weight, and each takes the oldest released,
+  non-yanked version that closes it and still fits the day's shared-slot
+  budget.
 
 The world keeps the truth and audits the service every day (fabrication rule,
-plan legality, plan maximality), so a run that completes is also a correctness
+plan legality and plan maximality), so a completed run is also a correctness
 proof of the state machine on that quarter. The metric is the quarter's loss
-(Â§11.3): lower is better; the baseline is the floor.
+(Stage 1 section 11): lower is better; the baseline is the floor.
 
-Usage (from anywhere, with the kickoff repo present):
+Usage (from anywhere, with the kickoff repo present)::
 
     python bench/compare.py --world "<path>/challenges/exposure/test" \
         --seeds 1-8 [--max] [--sizes ...]
-
-`--max` uses the largest quarter inside the spec's data volume (300
-deployments, 20 teams, 100 packages, 600 advisories, 180 days).
 """
 from __future__ import annotations
 
@@ -39,16 +37,20 @@ sys.path.insert(0, str(STAGE_ROOT))
 import app.core as core_mod                      # noqa: E402
 from app.core import State                       # noqa: E402
 from app.planner import compute_plan as my_plan  # noqa: E402
+from app.versions import order                   # noqa: E402
 
 
 def load_world(world_dir: str):
-    """Import world_1.py from the kickoff repo's test folder."""
-    path = pathlib.Path(world_dir) / "world_1.py"
-    if not path.is_file():
-        raise SystemExit(f"no world_1.py at {path}")
-    spec = importlib.util.spec_from_file_location("world_1", str(path))
+    """Import ``world_2.py`` and its ``world_1.py`` dependency."""
+    directory = pathlib.Path(world_dir).resolve()
+    world2_path = directory / "world_2.py"
+    if not world2_path.is_file():
+        raise SystemExit(f"no world_2.py at {world2_path}")
+    if str(directory) not in sys.path:
+        sys.path.insert(0, str(directory))
+    spec = importlib.util.spec_from_file_location("world_2", str(world2_path))
     module = importlib.util.module_from_spec(spec)
-    sys.modules["world_1"] = module   # dataclass introspection needs it registered
+    sys.modules["world_2"] = module
     spec.loader.exec_module(module)
     return module
 
@@ -85,52 +87,78 @@ class Shim:
         pass
 
 
-# ---- the Â§14 starting policy, verbatim ----------------------------------------------------
+# ---- the Stage-2 starting policy ------------------------------------------------------------
 
-def _version_tuple(text: str) -> tuple:
-    major, minor, patch = text.split(".")
-    return (int(major), int(minor), int(patch))
+def _is_yanked(state: State, ecosystem: str, package: str, version_order: tuple) -> bool:
+    for row in state.yanked.get((ecosystem, package), ()):
+        if order(ecosystem, row["version"]) == version_order:
+            return True
+    return False
 
 
-def _inside(version_tuple: tuple, ranges: list) -> bool:
-    return any((one["_intro"] is None or version_tuple >= one["_intro"])
-               and (one["_fixed"] is None or version_tuple < one["_fixed"])
-               for one in ranges)
+def _inside(version_order: tuple, ranges: list) -> bool:
+    for one in ranges:
+        introduced = one.get("_intro")
+        fixed = one.get("_fixed")
+        if ((introduced is None or version_order >= introduced)
+                and (fixed is None or version_order < fixed)):
+            return True
+    return False
 
 
 def baseline_plan(state: State, day: int, slots: int) -> list:
-    """The Â§14 policy: weight-ranked greedy, oldest closer per advisory."""
+    """The Stage-2 starting policy, including shared slots and exclusions."""
     if slots <= 0:
         return []
+
     rows = []
     for (deployment_id, advisory_id), exposure in state.exposures.items():
-        if not state.windowed(deployment_id, day):
+        if not state.windowed(deployment_id, day) or state.frozen(deployment_id, day):
             continue
         advisory = state.advisories[advisory_id]
+        ecosystem = advisory["ecosystem"]
         package = advisory["package"]
         running = state.deployments[deployment_id]["running"] or {}
-        version = running.get(package)
-        if version is None:
+        running_text = running.get((ecosystem, package))
+        if running_text is None:
             continue
-        running_tuple = _version_tuple(version)
-        closers = [text for released_tuple, text in state.releases.get(package, ())
-                   if released_tuple > running_tuple
-                   and not _inside(released_tuple, advisory["ranges"])]
+        running_order = order(ecosystem, running_text)
+        closers = []
+        for target_order, target_text in state.releases.get((ecosystem, package), ()):
+            if target_order <= running_order or _is_yanked(state, ecosystem, package,
+                                                           target_order):
+                continue
+            if not _inside(target_order, advisory["ranges"]):
+                closers.append((target_order, target_text))
         if not closers:
             continue
         weight = state.weight(deployment_id, advisory_id, day)
-        rows.append((-weight, deployment_id, advisory_id, package, closers[0]))
-    rows.sort()
+        rows.append((-weight, deployment_id, advisory_id, ecosystem, package, closers))
+
+    rows.sort(key=lambda row: row[:3])
     upgrades = []
     done = set()
-    for _neg_weight, deployment_id, _advisory_id, package, target in rows:
-        if (deployment_id, package) in done:
+    shared_groups = set()
+    used = 0
+    for _neg_weight, deployment_id, _advisory_id, ecosystem, package, closers in rows:
+        pair = (deployment_id, ecosystem, package)
+        if pair in done:
             continue
-        if len(upgrades) >= slots:
-            break
-        upgrades.append({"deployment_id": deployment_id, "package": package,
-                         "version": target})
-        done.add((deployment_id, package))
+        chosen = None
+        for target_order, target_text in closers:
+            group = (ecosystem, package, target_order)
+            cost = 0 if ecosystem != "plain" and group in shared_groups else 1
+            if used + cost <= slots:
+                chosen = (group, target_text, cost)
+                break
+        if chosen is None:
+            continue
+        group, target_text, cost = chosen
+        upgrades.append({"deployment_id": deployment_id, "ecosystem": ecosystem,
+                         "package": package, "version": target_text})
+        done.add(pair)
+        shared_groups.add(group)
+        used += cost
     return upgrades
 
 
@@ -156,7 +184,7 @@ def play(world_mod, quarter: dict, use_baseline: bool):
     core_mod.compute_plan = timed_planner(inner)
     state = State()
     shim = Shim(state)
-    played = world_mod.World(quarter, shim, 1)
+    played = world_mod.World(quarter, shim, 2)
     result = played.play()
     world_mod.audit(played)
     return result.loss, shim.calls
@@ -177,7 +205,7 @@ def parse_seeds(spec: str) -> list:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--world", required=True,
-                        help="folder holding world_1.py (challenges/exposure/test)")
+                        help="folder holding world_2.py (challenges/exposure/test)")
     parser.add_argument("--seeds", default="1-8", help="seeds, e.g. 1-8 or 1,2,7")
     parser.add_argument("--max", action="store_true",
                         help="the largest quarter inside the spec's data volume")
@@ -207,7 +235,7 @@ def main() -> int:
 
     print(f"quarter sizes: deployments={args.deployments} teams={args.teams} "
           f"packages={args.packages} advisories={args.advisories} days={args.days}")
-    print(f"{'seed':>6} {'baseline loss':>14} {'stage-1 loss':>13} {'delta':>12} "
+    print(f"{'seed':>6} {'baseline loss':>14} {'stage-2 loss':>13} {'delta':>12} "
           f"{'better':>7}")
     total_base = total_mine = 0
     wins = ties = losses = 0
@@ -231,13 +259,13 @@ def main() -> int:
         print(f"{seed:>6} {loss_base:>14} {loss_mine:>13} {delta:>+12} "
               f"{'yes' if delta > 0 else 'tie' if delta == 0 else 'NO':>7}")
         if delta < 0:
-            print(f"  !! seed {seed}: the stage-1 planner lost to the baseline",
+            print(f"  !! seed {seed}: the stage-2 planner lost to the baseline",
                   file=sys.stderr)
     print(f"{'total':>6} {total_base:>14} {total_mine:>13} "
           f"{total_base - total_mine:>+12}")
     print(f"seeds better: {wins}, ties: {ties}, worse: {losses}")
     print(f"slowest single plan call: baseline {slowest_base:.1f} ms, "
-          f"stage-1 {slowest_mine:.1f} ms")
+          f"stage-2 {slowest_mine:.1f} ms")
     reduction = 100.0 * (total_base - total_mine) / total_base if total_base else 0.0
     print(f"loss reduction vs baseline: {reduction:.1f}%")
     return 1 if losses else 0

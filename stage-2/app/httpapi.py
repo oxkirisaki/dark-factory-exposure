@@ -134,9 +134,9 @@ async def _respond(send, scope, status, body, content_type="application/json"):
     else:
         payload = json.dumps(body, separators=(",", ":"),
                              ensure_ascii=True).encode("utf-8")
-    headers = [("content-type", content_type)] if payload else []
-    headers.append(("content-length", str(len(payload))))
-    headers.append(("connection", "keep-alive"))
-    headers.append(("cache-control", "no-store"))
+    headers = [(b"content-type", content_type.encode("ascii"))] if payload else []
+    headers.append((b"content-length", str(len(payload)).encode("ascii")))
+    headers.append((b"connection", b"keep-alive"))
+    headers.append((b"cache-control", b"no-store"))
     await send({"type": "http.response.start", "status": status, "headers": headers})
     await send({"type": "http.response.body", "body": payload})
