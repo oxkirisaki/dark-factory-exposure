@@ -1439,22 +1439,24 @@ class State:
         exploited_open = 0
         risk = 0
         for (deployment_id, advisory_id), exposure in exposures.items():
-            # Accepted exposures weigh nothing and are not overdue.
-            if self._accepted_until(deployment_id, advisory_id, day) is not None:
-                continue
-            advisory = self.advisories[advisory_id]
-            exploited_day = get_exploited(advisory_id)
-            factor = EXPLOITED_FACTOR if (
-                exploited_day is not None and exploited_day <= day) else 1
-            late = OVERDUE_FACTOR if day > exposure["fix_by"] else 1
-            severity = get_severity(advisory_id)
-            risk += (self.criticality_at(deployment_id, day) * severity
-                     * factor * late)
+            accepted = self._accepted_until(deployment_id, advisory_id, day) is not None
+            if not accepted:
+                advisory = self.advisories[advisory_id]
+                exploited_day = get_exploited(advisory_id)
+                factor = EXPLOITED_FACTOR if (
+                    exploited_day is not None and exploited_day <= day) else 1
+                late = OVERDUE_FACTOR if day > exposure["fix_by"] else 1
+                severity = get_severity(advisory_id)
+                risk += (self.criticality_at(deployment_id, day) * severity
+                         * factor * late)
+                if day > exposure["fix_by"]:
+                    overdue += 1
+                if exploited_day is not None and exploited_day <= day:
+                    exploited_open += 1
+            # Accepted exposures weigh nothing and are not overdue, but the
+            # world's shown() includes them in len(shown), so open_exposures
+            # counts every exposure (accepted included).
             open_count += 1
-            if day > exposure["fix_by"]:
-                overdue += 1
-            if exploited_day is not None and exploited_day <= day:
-                exploited_open += 1
         result = {"day": day, "open_exposures": open_count,
                   "overdue": overdue, "exploited_open": exploited_open,
                   "risk": risk}
