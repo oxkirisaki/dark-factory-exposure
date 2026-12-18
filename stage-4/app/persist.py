@@ -135,8 +135,8 @@ def state_payload(state: State) -> dict:
     scans = {}
     for dep, scan_list in state.scans.items():
         scans[dep] = [[day, seq, [{"ecosystem": eco, "package": pkg, "version": version}
-                                  for (eco, pkg), version in running.items()]]
-                      for day, seq, running in scan_list]
+                                  for (eco, pkg), version in running.items()], accepted]
+                      for day, seq, running, accepted in scan_list]
     adv_revisions = {}
     for adv_id, rev_list in state.adv_revisions.items():
         adv_revisions[adv_id] = [[day, seq, ranges, severity]
@@ -441,11 +441,12 @@ def load_payload(state: State, payload: dict):
                 raise vd.Invalid(f"scans for {dep} must be a list")
             parsed = []
             for entry in scan_list:
-                if not isinstance(entry, list) or len(entry) != 3:
+                if not isinstance(entry, list) or len(entry) not in (3, 4):
                     raise vd.Invalid("invalid scan entry")
                 day = vd.as_int(entry[0], "scan day", low=0)
                 seq = vd.as_int(entry[1], "scan seq", low=0)
                 packages = entry[2]
+                accepted = entry[3] if len(entry) == 4 else day
                 if not isinstance(packages, list):
                     raise vd.Invalid("scan packages must be a list")
                 running = {}
@@ -459,7 +460,7 @@ def load_payload(state: State, payload: dict):
                     if key in running:
                         raise vd.Invalid("duplicate package in scan")
                     running[key] = one["version"]
-                parsed.append((day, seq, running))
+                parsed.append((day, seq, running, accepted))
             state.scans[dep] = parsed
 
     adv_revisions = payload.get("adv_revisions")

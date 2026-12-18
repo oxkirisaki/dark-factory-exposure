@@ -383,7 +383,7 @@ class State:
 
         # Relevant advisories: any advisory whose package appears in any scan.
         relevant = set()
-        for _d, _s, running in scans:
+        for _d, _s, running, _acc in scans:
             for key in running:
                 for adv_id in self.adv_by_package.get(key, ()):
                     if adv_id not in self.adv_withdrawn:
@@ -401,7 +401,7 @@ class State:
             # next scan day -- which is what keeps opened_day/fix_by correct and
             # preserves rule-4 maximality.
             moments = []
-            for scan_day, scan_seq, running in scans:
+            for scan_day, scan_seq, running, _acc in scans:
                 moments.append((scan_day, scan_seq, running))
             for rev_day, rev_seq, *_ in self.adv_revisions.get(adv_id, ()):
                 moments.append((rev_day, rev_seq, None))  # advisory revision moment
@@ -482,7 +482,7 @@ class State:
         key = (advisory["ecosystem"], advisory["package"])
         for deployment_id in self.deployments:
             running = self.deployments[deployment_id]["running"] or {}
-            if key in running or any(key in r for _d, _s, r in self.scans.get(deployment_id, ())):
+            if key in running or any(key in r for _d, _s, r, _acc in self.scans.get(deployment_id, ())):
                 self._recompute_deployment_exposures(deployment_id)
 
     def apply_release(self, ecosystem: str, package: str, version: str,
@@ -528,7 +528,14 @@ class State:
         running = {
             (one["ecosystem"], one["package"]): one["version"] for one in packages
         }
-        self.scans.setdefault(deployment_id, []).append((day, seq, running))
+        # The day this scan request was accepted: the watermark frontier at
+        # processing time, advanced by the scan's own day.  A scan dated in the
+        # past (a late report) must only be visible to ``known`` reads whose
+        # knowledge cutoff is at or after this day, otherwise a scan accepted
+        # after ``known`` wrongly rewrites exposures open at ``as_of``.
+        accepted_day = max(self.watermark, day)
+        self.scans.setdefault(deployment_id, []).append(
+            (day, seq, running, accepted_day))
         record = self.deployments[deployment_id]
         last = record["last_scan_day"]
         record["last_scan_day"] = day if last is None else max(last, day)
@@ -1145,8 +1152,8 @@ class State:
                                       for day, seq, exploited_day in exploits]
                              for adv_id, exploits in self.adv_exploits.items()},
             "scans": {dep: [[day, seq, [[eco, pkg, version]
-                                     for (eco, pkg), version in running.items()]]
-                          for day, seq, running in scans]
+                                     for (eco, pkg), version in running.items()], accepted]
+                          for day, seq, running, accepted in scans]
                       for dep, scans in self.scans.items()},
             "adv_revisions": {adv_id: [[day, seq, ranges, severity]
                                        for day, seq, ranges, severity in revisions]
@@ -1291,13 +1298,20 @@ class State:
         # as of day D.  Bounding by ``as_of_day`` here wrongly drops late
         # scans accepted after D but <= K that report packages for earlier
         # days, dropping exposures the world still sees at D.
+        #
+        # A scan is only visible once it has been *accepted* (its request
+        # processed).  A late scan dated on/before ``known_day`` but accepted
+        # after it must stay out of a ``known`` read, otherwise it wrongly
+        # closes exposures that were open at ``as_of``.
         bound_day = known_day if known_day is not None else as_of_day
-        scans = sorted(s for s in self.scans.get(deployment_id, ())
-                       if s[0] <= bound_day)
+        scans = sorted(
+            s for s in self.scans.get(deployment_id, ())
+            if s[0] <= bound_day
+            and (known_day is None or s[3] <= known_day))
         if not scans:
             return {}
         relevant = set()
-        for _d, _s, running in scans:
+        for _d, _s, running, _acc in scans:
             for key in running:
                 for adv_id in self.adv_by_package.get(key, ()):
                     if self.advisories[adv_id]["published_day"] <= as_of_day:
@@ -1311,10 +1325,10 @@ class State:
             # moments, so an exposure opens at the first moment coverage applies
             # (e.g. an amendment day) rather than at the next scan day.
             moments = []
-            for scan_day, _scan_seq, running in scans:
+            for scan_day, _scan_seq, running, _acc in scans:
                 moments.append((scan_day, _scan_seq, running))
             for rev_day, rev_seq, *_ in self.adv_revisions.get(adv_id, ()):
-                if rev_day <= as_of_day:
+                if rev_day <= bound_day:
                     moments.append((rev_day, rev_seq, None))  # advisory revision moment
             moments.sort(key=lambda m: m[:2])
 
@@ -1322,9 +1336,9 @@ class State:
             opened_day = None
             current_version = None
             seen_scan = False  # world skips advisory moments before first scan
+            opened_at_as_of = None  # exposure open once all moments up to as_of_day are known
+            version_at_as_of = None
             for day, seq, payload in moments:
-                if day > as_of_day:
-                    break  # only moments up to as_of_day count for an as_of read
                 if payload is not None:
                     running = dict(payload)
                     seen_scan = True
@@ -1335,23 +1349,25 @@ class State:
                     if opened_day is not None:
                         opened_day = None
                         current_version = None
-                    continue
-                coverage = self._coverage_at(adv_id, day, seq)
-                if coverage is None or not self.inside(key[0], version, coverage[0]):
-                    if opened_day is not None:
-                        opened_day = None
-                        current_version = None
-                    continue
-                if opened_day is None:
-                    opened_day = day
-                    current_version = version
                 else:
-                    current_version = version
-            if opened_day is not None:
+                    coverage = self._coverage_at(adv_id, day, seq)
+                    if coverage is None or not self.inside(key[0], version, coverage[0]):
+                        if opened_day is not None:
+                            opened_day = None
+                            current_version = None
+                    elif opened_day is None:
+                        opened_day = day
+                        current_version = version
+                    else:
+                        current_version = version
+                if day <= as_of_day:
+                    opened_at_as_of = opened_day
+                    version_at_as_of = current_version
+            if opened_at_as_of is not None:
                 new_exposures[adv_id] = {
-                    "version": current_version,
-                    "opened_day": opened_day,
-                    "fix_by": opened_day + band_days(
+                    "version": version_at_as_of,
+                    "opened_day": opened_at_as_of,
+                    "fix_by": opened_at_as_of + band_days(
                         self._severity_on(adv_id, as_of_day)),
                 }
         return new_exposures
@@ -1368,12 +1384,16 @@ class State:
             if advisory["published_day"] <= as_of_day:
                 adv_exploited[adv_id] = self._exploited_on(adv_id, known_day)
         for deployment_id in self.deployments:
-            # ``known_day`` is always >= ``as_of_day`` when set, so bounding
-            # scans by ``as_of_day`` is the operative restriction: a deployment
+            # ``known_day`` is always >= ``as_of_day`` when set.  A deployment
             # runs, at the as_of moment, what its last scan up to that moment
-            # reported (never the watermark's last scan).
-            scans = sorted(s for s in self.scans.get(deployment_id, ())
-                           if s[0] <= as_of_day)
+            # reported (never the watermark's last scan).  When a knowledge
+            # cutoff is set, only scans accepted on/before ``known_day`` count:
+            # a late scan accepted after ``known`` must not rewrite the running
+            # set the world saw at ``as_of``.
+            scans = sorted(
+                s for s in self.scans.get(deployment_id, ())
+                if s[0] <= as_of_day
+                and (known_day is None or s[3] <= known_day))
             running = {}
             last_scan_day = None
             if scans:
