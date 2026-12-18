@@ -846,3 +846,32 @@ def test_idempotency_store_is_part_of_state(state, tmp_path):
                  "severity": 75, "likelihood": 10, "day": 1}, "d2")[0] == 201
     # and the watermark survived
     assert reopened.watermark == 2
+
+
+# ---- §4.6 `known` requires `as_of` ------------------------------------------------
+
+def test_known_without_as_of_is_rejected(state):
+    # seed state so watermark > 0
+    post(state, "/releases", FEED,
+         {"package": "libz", "version": "1.0.0", "day": 6}, "r1")
+    post(state, "/advisories", FEED,
+         {"advisory_id": "A1", "package": "libz",
+          "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
+          "severity": 80, "likelihood": 200, "day": 6}, "a1")
+    post(state, "/deployments/d2/scans", SCANNER,
+         {"day": 6, "packages": [{"package": "libz", "version": "1.0.0"}]},
+         "s1")
+
+    # `known` without `as_of` is 422 on both read paths
+    assert error_of(get(state, "/exposures", OPS, {"known": 5})) \
+        == "validation_failed"
+    assert error_of(get(state, "/summary", OPS, {"known": 5})) \
+        == "validation_failed"
+
+    # `known` together with `as_of` is fine
+    assert get(state, "/exposures", OPS, {"as_of": 3, "known": 5})[0] == 200
+    assert get(state, "/summary", OPS, {"as_of": 3, "known": 5})[0] == 200
+
+    # plain reads (no known) are still fine
+    assert get(state, "/exposures", OPS)[0] == 200
+    assert get(state, "/summary", OPS)[0] == 200

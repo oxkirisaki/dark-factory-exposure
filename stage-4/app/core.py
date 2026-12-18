@@ -1173,7 +1173,9 @@ class State:
             return None
         known = vd.as_known_query(query["known"], "known", low=0,
                                   high=self.watermark)
-        if as_of is not None and known < as_of:
+        if as_of is None:
+            raise vd.Invalid("known requires as_of")
+        if known < as_of:
             raise vd.Invalid("known must be at least as_of")
         return known
 
