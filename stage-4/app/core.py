@@ -1267,7 +1267,7 @@ class State:
         for _d, _s, running in scans:
             for key in running:
                 for adv_id in self.adv_by_package.get(key, ()):
-                    if self.advisories[adv_id]["published_day"] <= known_day:
+                    if self.advisories[adv_id]["published_day"] <= as_of_day:
                         relevant.add(adv_id)
         new_exposures: dict = {}
         for adv_id in sorted(relevant):
@@ -1281,7 +1281,7 @@ class State:
             for scan_day, _scan_seq, running in scans:
                 moments.append((scan_day, _scan_seq, running))
             for rev_day, rev_seq, *_ in self.adv_revisions.get(adv_id, ()):
-                if rev_day <= known_day:
+                if rev_day <= as_of_day:
                     moments.append((rev_day, rev_seq, None))  # advisory revision moment
             moments.sort(key=lambda m: m[:2])
 
@@ -1330,7 +1330,7 @@ class State:
         deployments = {}
         adv_exploited = {}
         for adv_id, advisory in self.advisories.items():
-            if advisory["published_day"] <= known_day:
+            if advisory["published_day"] <= as_of_day:
                 adv_exploited[adv_id] = advisory["exploited_day"]
         for deployment_id in self.deployments:
             scans = sorted(s for s in self.scans.get(deployment_id, ())
