@@ -1300,7 +1300,7 @@ class State:
         for _d, _s, running in scans:
             for key in running:
                 for adv_id in self.adv_by_package.get(key, ()):
-                    if self.advisories[adv_id]["published_day"] <= bound_day:
+                    if self.advisories[adv_id]["published_day"] <= as_of_day:
                         relevant.add(adv_id)
         new_exposures: dict = {}
         for adv_id in sorted(relevant):
@@ -1314,7 +1314,7 @@ class State:
             for scan_day, _scan_seq, running in scans:
                 moments.append((scan_day, _scan_seq, running))
             for rev_day, rev_seq, *_ in self.adv_revisions.get(adv_id, ()):
-                if rev_day <= bound_day:
+                if rev_day <= as_of_day:
                     moments.append((rev_day, rev_seq, None))  # advisory revision moment
             moments.sort(key=lambda m: m[:2])
 
@@ -1323,6 +1323,8 @@ class State:
             current_version = None
             seen_scan = False  # world skips advisory moments before first scan
             for day, seq, payload in moments:
+                if day > as_of_day:
+                    break  # only moments up to as_of_day count for an as_of read
                 if payload is not None:
                     running = dict(payload)
                     seen_scan = True
@@ -1362,11 +1364,8 @@ class State:
         exposures: dict = {}
         deployments = {}
         adv_exploited = {}
-        # ``bound_day`` is the latest day whose knowledge (advisories, scans,
-        # revisions) is visible: ``known_day`` when set, else ``as_of_day``.
-        bound_day = known_day if known_day is not None else as_of_day
         for adv_id, advisory in self.advisories.items():
-            if advisory["published_day"] <= bound_day:
+            if advisory["published_day"] <= as_of_day:
                 adv_exploited[adv_id] = self._exploited_on(adv_id, known_day)
         for deployment_id in self.deployments:
             # ``known_day`` is always >= ``as_of_day`` when set, so bounding
