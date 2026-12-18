@@ -1170,10 +1170,22 @@ class State:
         for dep, adv, exposure in snap["exposures"]:
             exposures[(dep, adv)] = exposure
         deployments = {}
-        for dep, record in snap["deployments"].items():
-            running = {(eco, pkg): version for eco, pkg, version in record["running"]}
+        for dep in snap["deployments"]:
+            # Recompute running and last_scan_day from scans up to ``day`` (latest
+            # by (day, seq)) instead of reading the end-of-day snapshot, which can
+            # be stale when a late scan for ``day`` arrives after the watermark has
+            # advanced past ``day`` (Bug 2 updates live record["running"] but not
+            # the historical snapshot).  ``exposures`` stay from the snapshot since
+            # deployment_record only uses material[1].
+            scans = [s for s in self.scans.get(dep, ()) if s[0] <= day]
+            running = {}
+            last_scan_day = None
+            if scans:
+                latest = max(scans, key=lambda s: (s[0], s[1]))
+                last_scan_day = latest[0]
+                running = dict(latest[2])
             deployments[dep] = {"running": running,
-                                "last_scan_day": record["last_scan_day"]}
+                                "last_scan_day": last_scan_day}
         return exposures, deployments, snap["advisories"]
 
     def _needs(self, ecosystem: str, package: str, version: str) -> list:
