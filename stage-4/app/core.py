@@ -722,7 +722,7 @@ class State:
             if not has_ranges and not has_severity:
                 raise vd.Invalid("an amendment must name ranges and/or severity")
             if has_ranges:
-                body["_ecosystem"] = vd.ecosystem_of(body)
+                body["_ecosystem"] = self.advisories[params["advisory_id"]]["ecosystem"]
                 body["_ranges"] = vd.as_ranges(body["ranges"], body["_ecosystem"])
             if has_severity:
                 vd.as_int(body["severity"], "severity", low=0, high=100)
