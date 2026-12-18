@@ -381,27 +381,55 @@ class State:
         for adv_id in sorted(relevant):
             advisory = self.advisories[adv_id]
             key = (advisory["ecosystem"], advisory["package"])
-            current = None  # {"opened_day": int, "version": str} or None
+
+            # Build a merged timeline: scan moments carry the running set;
+            # advisory revision moments change this advisory's coverage between
+            # scans.  Walking both together lets us open an exposure at the first
+            # moment coverage applies (e.g. an amendment day), not just at the
+            # next scan day -- which is what keeps opened_day/fix_by correct and
+            # preserves rule-4 maximality.
+            moments = []
             for scan_day, scan_seq, running in scans:
+                moments.append((scan_day, scan_seq, running))
+            for rev_day, rev_seq, *_ in self.adv_revisions.get(adv_id, ()):
+                moments.append((rev_day, rev_seq, None))  # advisory revision moment
+            moments.sort(key=lambda m: m[:2])
+
+            running = {}  # (ecosystem, package) -> version; updated at scan moments
+            opened_day = None
+            current_version = None
+            seen_scan = False  # world skips advisory moments before first scan
+            for day, seq, payload in moments:
+                if payload is not None:
+                    # Scan moment: replace the running set.
+                    running = dict(payload)
+                    seen_scan = True
+                elif not seen_scan:
+                    # Advisory revision before any scan: nothing runs yet,
+                    # so no exposure can exist.  (World's rebuild() skips these.)
+                    continue
                 version = running.get(key)
                 if version is None:
-                    if current is not None:
-                        current = None
+                    if opened_day is not None:
+                        opened_day = None
+                        current_version = None
                     continue
-                coverage = self._coverage_at(adv_id, scan_day, scan_seq)
+                coverage = self._coverage_at(adv_id, day, seq)
                 if coverage is None or not self.inside(key[0], version, coverage[0]):
-                    if current is not None:
-                        current = None
+                    if opened_day is not None:
+                        opened_day = None
+                        current_version = None
                     continue
-                if current is None:
-                    current = {"opened_day": scan_day, "version": version}
+                if opened_day is None:
+                    opened_day = day
+                    current_version = version
                 else:
-                    current["version"] = version
-            if current is not None:
+                    current_version = version
+            if opened_day is not None:
                 new_exposures[adv_id] = {
-                    "version": current["version"],
-                    "opened_day": current["opened_day"],
-                    "fix_by": current["opened_day"] + band_days(advisory["severity"]),
+                    "version": current_version,
+                    "opened_day": opened_day,
+                    "fix_by": opened_day + band_days(advisory["severity"]),
                 }
 
         # The scan walk only sees advisories that existed at a scan moment.  An
@@ -1229,27 +1257,49 @@ class State:
         for adv_id in sorted(relevant):
             advisory = self.advisories[adv_id]
             key = (advisory["ecosystem"], advisory["package"])
-            current = None  # {"opened_day": int, "version": str} or None
+
+            # Merged timeline of scan moments and this advisory's revision
+            # moments, so an exposure opens at the first moment coverage applies
+            # (e.g. an amendment day) rather than at the next scan day.
+            moments = []
             for scan_day, _scan_seq, running in scans:
+                moments.append((scan_day, _scan_seq, running))
+            for rev_day, rev_seq, *_ in self.adv_revisions.get(adv_id, ()):
+                moments.append((rev_day, rev_seq, None))  # advisory revision moment
+            moments.sort(key=lambda m: m[:2])
+
+            running = {}  # (ecosystem, package) -> version; updated at scan moments
+            opened_day = None
+            current_version = None
+            seen_scan = False  # world skips advisory moments before first scan
+            for day, seq, payload in moments:
+                if payload is not None:
+                    running = dict(payload)
+                    seen_scan = True
+                elif not seen_scan:
+                    continue
                 version = running.get(key)
                 if version is None:
-                    if current is not None:
-                        current = None
+                    if opened_day is not None:
+                        opened_day = None
+                        current_version = None
                     continue
-                coverage = self._coverage_at(adv_id, scan_day, _scan_seq)
+                coverage = self._coverage_at(adv_id, day, seq)
                 if coverage is None or not self.inside(key[0], version, coverage[0]):
-                    if current is not None:
-                        current = None
+                    if opened_day is not None:
+                        opened_day = None
+                        current_version = None
                     continue
-                if current is None:
-                    current = {"opened_day": scan_day, "version": version}
+                if opened_day is None:
+                    opened_day = day
+                    current_version = version
                 else:
-                    current["version"] = version
-            if current is not None:
+                    current_version = version
+            if opened_day is not None:
                 new_exposures[adv_id] = {
-                    "version": current["version"],
-                    "opened_day": current["opened_day"],
-                    "fix_by": current["opened_day"] + band_days(
+                    "version": current_version,
+                    "opened_day": opened_day,
+                    "fix_by": opened_day + band_days(
                         self._severity_on(adv_id, as_of_day)),
                 }
         return new_exposures
