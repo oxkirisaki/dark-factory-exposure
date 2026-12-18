@@ -212,9 +212,9 @@ def as_idempotency_key(value: object) -> str:
 LATE_SCAN_TOLERANCE = 14
 
 
-def as_since(value: object, field: str = "since") -> int:
+def as_since(value: object, field: str = "since", high: int | None = None) -> int:
     """An optional `since` day: an integer from 0 to the flag's day."""
-    return as_int(value, field, low=0)
+    return as_int(value, field, low=0, high=high)
 
 
 def as_until(value: object, field: str = "until") -> int:

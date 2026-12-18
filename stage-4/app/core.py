@@ -725,9 +725,9 @@ class State:
             return body
         if kind == "adv_exploited":
             vd.check_object(body, {"day", "since"}, {"day"})
-            vd.as_day(body["day"])
+            body["day"] = vd.as_day(body["day"])
             if "since" in body:
-                body["_since"] = vd.as_since(body["since"], "since")
+                body["_since"] = vd.as_since(body["since"], "since", high=body["day"])
             else:
                 body["_since"] = None
             return body
@@ -1466,9 +1466,12 @@ class State:
             get_exploited = lambda adv: adv_exploited[adv]
             get_severity = lambda adv: self._severity_on(adv, day)
         elif day != self.watermark:
-            # Historical read: recompute from live state using scans up to `day`,
-            # evaluated as of `day`.
-            exposures, _deployments, adv_exploited = self._known_material(day, day)
+            # Historical read with no knowledge cutoff: recompute from live state
+            # using scans up to `day`, evaluated as of `day`.  `known_day=None`
+            # keeps exploit-flag visibility gated only by `since <= day` (a flag
+            # reported after `as_of` day is still visible), matching
+            # `_exploited_on(adv_id, None)`.
+            exposures, _deployments, adv_exploited = self._known_material(None, day)
             get_exploited = lambda adv: adv_exploited[adv]
             get_severity = lambda adv: self._severity_on(adv, day)
         else:
