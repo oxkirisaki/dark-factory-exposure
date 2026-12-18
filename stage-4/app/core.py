@@ -519,7 +519,10 @@ class State:
             record["running"] = running
             self._reassess(deployment_id, day)
         else:
-            # Late scan: do not overwrite current running; recompute exposures.
+            # Late scan: running reflects the latest scan; recompute exposures
+            # against it so the planner sees the current running set.
+            latest = max(self.scans[deployment_id], key=lambda s: s[:2])
+            record["running"] = dict(latest[2])
             self._recompute_deployment_exposures(deployment_id)
 
     def apply_change(self, deployment_id: str, day: int, criticality, windows):
@@ -1252,7 +1255,8 @@ class State:
         for _d, _s, running in scans:
             for key in running:
                 for adv_id in self.adv_by_package.get(key, ()):
-                    relevant.add(adv_id)
+                    if self.advisories[adv_id]["published_day"] <= known_day:
+                        relevant.add(adv_id)
         new_exposures: dict = {}
         for adv_id in sorted(relevant):
             advisory = self.advisories[adv_id]
@@ -1265,7 +1269,8 @@ class State:
             for scan_day, _scan_seq, running in scans:
                 moments.append((scan_day, _scan_seq, running))
             for rev_day, rev_seq, *_ in self.adv_revisions.get(adv_id, ()):
-                moments.append((rev_day, rev_seq, None))  # advisory revision moment
+                if rev_day <= known_day:
+                    moments.append((rev_day, rev_seq, None))  # advisory revision moment
             moments.sort(key=lambda m: m[:2])
 
             running = {}  # (ecosystem, package) -> version; updated at scan moments
@@ -1313,7 +1318,8 @@ class State:
         deployments = {}
         adv_exploited = {}
         for adv_id, advisory in self.advisories.items():
-            adv_exploited[adv_id] = advisory["exploited_day"]
+            if advisory["published_day"] <= known_day:
+                adv_exploited[adv_id] = advisory["exploited_day"]
         for deployment_id in self.deployments:
             scans = sorted(s for s in self.scans.get(deployment_id, ())
                            if s[0] <= known_day)
