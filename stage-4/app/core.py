@@ -1260,7 +1260,7 @@ class State:
         ``as_of=D`` shows what was known by day K, assessed as of day D.
         """
         scans = sorted(s for s in self.scans.get(deployment_id, ())
-                       if s[0] <= known_day)
+                       if s[0] <= as_of_day)
         if not scans:
             return {}
         relevant = set()
