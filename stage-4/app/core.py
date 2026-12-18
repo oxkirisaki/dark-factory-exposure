@@ -1357,16 +1357,16 @@ class State:
             if advisory["published_day"] <= as_of_day:
                 adv_exploited[adv_id] = self._exploited_on(adv_id, known_day)
         for deployment_id in self.deployments:
+            # ``known_day`` is always >= ``as_of_day`` when set, so bounding
+            # scans by ``as_of_day`` is the operative restriction: a deployment
+            # runs, at the as_of moment, what its last scan up to that moment
+            # reported (never the watermark's last scan).
             scans = sorted(s for s in self.scans.get(deployment_id, ())
-                           if known_day is None or s[0] <= known_day)
+                           if s[0] <= as_of_day)
             running = {}
             last_scan_day = None
             if scans:
                 last_scan_day = scans[-1][0]
-                # A deployment runs, at a moment, what its last scan up to that
-                # moment reported: only the latest scan's packages (up to
-                # known_day), not the merge of every scan up to known_day (a
-                # later scan can remove a package an earlier scan reported).
                 running = dict(scans[-1][2])
             deployments[deployment_id] = {
                 "running": running,
