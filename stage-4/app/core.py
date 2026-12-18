@@ -190,16 +190,15 @@ class State:
                 break
         return best
 
-    def _exploited_on(self, advisory_id: str, day: int) -> int | None:
+    def _exploited_on(self, advisory_id: str, day: int | None) -> int | None:
         """An advisory's exploited_day at the end of `day` (last exploit flag
-        reported up to that day). None when the flag had not been reported yet."""
-        best = None
+        reported up to that day). None when the flag had not been reported yet.
+        When `day` is None (no knowledge cutoff), returns the since value if any
+        exploit flag exists, ignoring when it was reported."""
         for rep_day, _seq, exploited_day in self.adv_exploits.get(advisory_id, ()):
-            if rep_day <= day:
-                best = exploited_day
-            else:
-                break
-        return best
+            if day is None or rep_day <= day:
+                return exploited_day
+        return None
 
     def _fix_by_at(self, deployment_id: str, advisory_id: str, day: int) -> int:
         """Rule 5 restated: opened_day + days(§9) for severity read at `day`."""
@@ -1352,10 +1351,10 @@ class State:
         adv_exploited = {}
         for adv_id, advisory in self.advisories.items():
             if advisory["published_day"] <= as_of_day:
-                adv_exploited[adv_id] = self._exploited_on(adv_id, as_of_day)
+                adv_exploited[adv_id] = self._exploited_on(adv_id, known_day)
         for deployment_id in self.deployments:
             scans = sorted(s for s in self.scans.get(deployment_id, ())
-                           if s[0] <= known_day)
+                           if known_day is None or s[0] <= known_day)
             running = {}
             last_scan_day = None
             if scans:
@@ -1410,10 +1409,11 @@ class State:
                 exposures, _deployments, _adv_exploited = material
                 all_rows = sorted(exposures.keys())
             elif as_of is not None:
-                # Historical read: recompute from live state using scans up to
-                # `as_of`, evaluated as of `as_of`.  Snapshots can't reflect late
-                # scans that landed after the snapshot was taken.
-                material = self._known_material(as_of, as_of)
+                # Historical read: recompute from live state.  `known` may be
+                # None (no knowledge cutoff), in which case all scans and all
+                # exploit flags are visible; otherwise knowledge is cut off at
+                # `known`.  Evaluated as of `as_of`.
+                material = self._known_material(known, day)
                 exposures, _deployments, _adv_exploited = material
                 all_rows = sorted(exposures.keys())
             else:
