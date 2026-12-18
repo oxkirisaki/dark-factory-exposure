@@ -1203,11 +1203,11 @@ class State:
             if scans:
                 latest = max(scans, key=lambda s: (s[0], s[1]))
                 last_scan_day = latest[0]
-                # running accumulates every package the deployment has ever run
-                # (merge all scans up to `day`) so as_of `via`/packages match the
-                # world's tops()/reported, which never drops a package once seen.
-                for _, _, scan_running in scans:
-                    running.update(scan_running)
+                # A deployment runs, at a moment, what its last scan up to that
+                # moment reported: only the latest scan's packages, not the
+                # merge of every scan up to `day` (a later scan can remove a
+                # package an earlier scan reported).
+                running = dict(latest[2])
             deployments[dep] = {"running": running,
                                 "last_scan_day": last_scan_day}
         return exposures, deployments, snap["advisories"]
@@ -1363,11 +1363,11 @@ class State:
             last_scan_day = None
             if scans:
                 last_scan_day = scans[-1][0]
-                # running accumulates every package the deployment has ever run
-                # (merge all scans up to known_day) so historical `via` matches
-                # the world's tops(), which never drops a package once seen.
-                for _, _, scan_running in scans:
-                    running.update(scan_running)
+                # A deployment runs, at a moment, what its last scan up to that
+                # moment reported: only the latest scan's packages (up to
+                # known_day), not the merge of every scan up to known_day (a
+                # later scan can remove a package an earlier scan reported).
+                running = dict(scans[-1][2])
             deployments[deployment_id] = {
                 "running": running,
                 "last_scan_day": last_scan_day,
