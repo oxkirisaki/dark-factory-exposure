@@ -1283,8 +1283,17 @@ class State:
         ``as_of_day`` (the ``as_of`` read day), so a read with ``known=K`` and
         ``as_of=D`` shows what was known by day K, assessed as of day D.
         """
+        # Scan visibility is bounded by ``known_day`` (the latest day whose
+        # scans/revisions are known), falling back to ``as_of_day`` when no
+        # knowledge cutoff is set.  Since ``known_day >= as_of_day`` whenever
+        # both are present, this is the operative restriction: a read with
+        # ``known=K`` and ``as_of=D`` shows what was known by day K, assessed
+        # as of day D.  Bounding by ``as_of_day`` here wrongly drops late
+        # scans accepted after D but <= K that report packages for earlier
+        # days, dropping exposures the world still sees at D.
+        bound_day = known_day if known_day is not None else as_of_day
         scans = sorted(s for s in self.scans.get(deployment_id, ())
-                       if s[0] <= as_of_day)
+                       if s[0] <= bound_day)
         if not scans:
             return {}
         relevant = set()
