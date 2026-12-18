@@ -308,6 +308,11 @@ class State:
         held = {}
         for (ecosystem, package), version in running.items():
             for advisory_id in self.adv_by_package.get((ecosystem, package), ()):
+                if advisory_id in self.adv_withdrawn:
+                    # A withdrawal removes coverage from the withdrawal day onward,
+                    # so a withdrawn advisory is never (re-)exposed, even when a
+                    # later scan still reports the vulnerable version.
+                    continue
                 advisory = self.advisories[advisory_id]
                 if self.inside(ecosystem, version, advisory["ranges"]):
                     held[advisory_id] = version
@@ -1330,6 +1335,11 @@ class State:
             for rev_day, rev_seq, *_ in self.adv_revisions.get(adv_id, ()):
                 if rev_day <= bound_day:
                     moments.append((rev_day, rev_seq, None))  # advisory revision moment
+            withdrawn = self.adv_withdrawn.get(adv_id)
+            if withdrawn is not None:
+                wd_day, wd_seq = withdrawn
+                if wd_day <= bound_day:
+                    moments.append((wd_day, wd_seq, None))  # advisory withdrawal moment
             moments.sort(key=lambda m: m[:2])
 
             running = {}  # (ecosystem, package) -> version; updated at scan moments
@@ -1526,8 +1536,12 @@ class State:
                          * factor * late)
                 if day > exposure["fix_by"]:
                     overdue += 1
-                if exploited_day is not None and exploited_day <= day:
-                    exploited_open += 1
+            # `exploited_open` counts every open exposure whose advisory was
+            # exploited on/before `day`, accepted ones included -- matching
+            # `sum(e["exploited"] for e in want)` in the world's rows_at.
+            exploited_day = get_exploited(advisory_id)
+            if exploited_day is not None and exploited_day <= day:
+                exploited_open += 1
             # Accepted exposures weigh nothing and are not overdue, but the
             # world's shown() includes them in len(shown), so open_exposures
             # counts every exposure (accepted included).
