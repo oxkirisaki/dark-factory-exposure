@@ -401,7 +401,28 @@ class State:
                 new_exposures[adv_id] = {
                     "version": current["version"],
                     "opened_day": current["opened_day"],
+                    "fix_by": current["opened_day"] + band_days(advisory["severity"]),
                 }
+
+        # The scan walk only sees advisories that existed at a scan moment.  An
+        # advisory published after this deployment's last scan -- or a package
+        # the deployment only now runs in a vulnerable version -- is still an
+        # open exposure while the current running is vulnerable, and the
+        # world's rule-4 audit sees it from truth.  Open those here so a later
+        # recompute (for example a late-scan resend) cannot wipe an exposure
+        # that was already opened, e.g. by advisory publication.
+        current_running = self.deployments[deployment_id]["running"] or {}
+        for key, version in current_running.items():
+            for adv_id in self.adv_by_package.get(key, ()):
+                if adv_id in self.adv_withdrawn or adv_id in new_exposures:
+                    continue
+                advisory = self.advisories[adv_id]
+                if self.inside(key[0], version, advisory["ranges"]):
+                    new_exposures[adv_id] = {
+                        "version": version,
+                        "opened_day": advisory["published_day"],
+                        "fix_by": advisory["published_day"] + band_days(advisory["severity"]),
+                    }
 
         old_advs = self.exposures_by_dep.get(deployment_id, set())
         new_advs = set(new_exposures.keys())
@@ -444,6 +465,10 @@ class State:
         advisory.setdefault("withdrawn_day", None)
         key = (advisory["ecosystem"], advisory["package"])
         self.adv_by_package.setdefault(key, []).append(advisory_id)
+        # A newly published advisory exposes every deployment already running its
+        # package, even when no new scan arrives (the world's rule-4 audit sees
+        # these exposures from truth, so the planner must too).
+        self._recompute_advisory_exposures(advisory_id)
         self.adv_revisions.setdefault(advisory_id, []).append(
             (advisory["published_day"], 0,
              [{"introduced": one["introduced"], "fixed": one["fixed"],
@@ -607,7 +632,7 @@ class State:
             return
         feed_only = ("release", "advise", "adv_exploited", "adv_amend", "adv_withdraw", "yank")
         scanner_only = ("dep_scan",)
-        ops_only = ("plan", "token", "dep_change", "adv_get", "summary", "acceptance")
+        ops_only = ("plan", "token", "dep_change", "adv_get", "summary")
         team_read = ("dep_get", "exposures")
         if kind in feed_only and scope != "feed":
             raise Refused("forbidden", "this caller may not make this call")
@@ -941,8 +966,10 @@ class State:
             if scope != "ops" and self.deployments[deployment_id]["team_id"] != \
                     scope.split(":", 1)[1]:
                 raise Refused("not_found", f"unknown deployment {deployment_id!r}")
-            if advisory_id not in self.advisories:
-                raise Refused("not_found", f"unknown advisory {advisory_id!r}")
+            if advisory_id not in self.advisories or \
+                    (deployment_id, advisory_id) not in self.exposures:
+                raise Refused("not_exposed",
+                              f"no open exposure of {deployment_id!r} to {advisory_id!r}")
             self.apply_acceptance(deployment_id, advisory_id,
                                   body["_day"], body["_until"], body["_day"])
             self.watermark = max(self.watermark, body["_day"])
