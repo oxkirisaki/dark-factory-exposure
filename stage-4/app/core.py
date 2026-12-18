@@ -121,6 +121,8 @@ class State:
         self.scans = {}
         # advisory_id -> [(day, seq, ranges, severity), ...] every amendment, moment-ordered
         self.adv_revisions = {}
+        # advisory_id -> [(day, seq, exploited_day), ...] every exploit flag, moment-ordered
+        self.adv_exploits = {}
         # advisory_id -> (day, seq) of its withdrawal, or absent
         self.adv_withdrawn = {}
         # (deployment_id, advisory_id) -> [{"from", "until", "day"}, ...]
@@ -184,6 +186,17 @@ class State:
         for day_seq, _seq, _ranges, severity in self.adv_revisions.get(advisory_id, ()):
             if day_seq <= day:
                 best = severity
+            else:
+                break
+        return best
+
+    def _exploited_on(self, advisory_id: str, day: int) -> int | None:
+        """An advisory's exploited_day at the end of `day` (last exploit flag
+        reported up to that day). None when the flag had not been reported yet."""
+        best = None
+        for rep_day, _seq, exploited_day in self.adv_exploits.get(advisory_id, ()):
+            if rep_day <= day:
+                best = exploited_day
             else:
                 break
         return best
@@ -504,8 +517,13 @@ class State:
               for one in advisory["ranges"]],
              advisory["severity"]))
 
-    def apply_exploited(self, advisory_id: str, day: int, since: int | None = None):
-        self.advisories[advisory_id]["exploited_day"] = since if since is not None else day
+    def apply_exploited(self, advisory_id: str, day: int, since: int | None = None,
+                        seq: int = 0):
+        exploited_day = since if since is not None else day
+        self.advisories[advisory_id]["exploited_day"] = exploited_day
+        # Record the exploit flag moment so historical (as_of) reads can look
+        # up exploited_day as of a given day instead of the current value.
+        self.adv_exploits.setdefault(advisory_id, []).append((day, seq, exploited_day))
 
     def apply_scan(self, deployment_id: str, day: int, packages: list, seq: int = 0):
         running = {
@@ -960,7 +978,7 @@ class State:
             if since is not None and since < advisory["published_day"]:
                 raise Refused("before_publication",
                               f"since {since} is before publication {advisory['published_day']}")
-            self.apply_exploited(advisory_id, body["day"], since)
+            self.apply_exploited(advisory_id, body["day"], since, seq)
             self.watermark = max(self.watermark, body["day"])
             events.append(("exploited", {"advisory_id": advisory_id,
                                          "day": body["day"], "since": since}))
@@ -1124,6 +1142,9 @@ class State:
             },
             "advisories": {adv_id: advisory["exploited_day"]
                            for adv_id, advisory in self.advisories.items()},
+            "adv_exploits": {adv_id: [[day, seq, exploited_day]
+                                      for day, seq, exploited_day in exploits]
+                             for adv_id, exploits in self.adv_exploits.items()},
             "scans": {dep: [[day, seq, [[eco, pkg, version]
                                      for (eco, pkg), version in running.items()]]
                           for day, seq, running in scans]
@@ -1331,7 +1352,7 @@ class State:
         adv_exploited = {}
         for adv_id, advisory in self.advisories.items():
             if advisory["published_day"] <= as_of_day:
-                adv_exploited[adv_id] = advisory["exploited_day"]
+                adv_exploited[adv_id] = self._exploited_on(adv_id, as_of_day)
         for deployment_id in self.deployments:
             scans = sorted(s for s in self.scans.get(deployment_id, ())
                            if s[0] <= known_day)
@@ -1509,7 +1530,7 @@ class State:
                      "tokens_held", "caller_tokens", "token_owner", "yanked",
                      "freezes", "_day_snapshots", "_as_of_floor", "_exp_sorted",
                      "_summary_cache", "_exposure_query_cache",
-                     "scans", "adv_revisions", "adv_withdrawn", "acceptances",
+                     "scans", "adv_revisions", "adv_exploits", "adv_withdrawn", "acceptances",
                      "sequence"):
             setattr(self, name, getattr(new_state, name))
         snapshot_and_truncate(self)
